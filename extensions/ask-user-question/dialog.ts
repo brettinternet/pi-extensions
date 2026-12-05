@@ -189,7 +189,7 @@ export class Questionnaire implements Focusable {
     if (!this.finished) this.tui.requestRender();
   }
 
-  private renderPreview(text: string, width: number): string[] {
+  private renderPreview(text: string, width: number): readonly string[] {
     let markdown = this.previews.get(text);
     if (!markdown) { markdown = new Markdown(text, 0, 0, getMarkdownTheme()); this.previews.set(text, markdown); }
     if (width < 5) return markdown.render(width);

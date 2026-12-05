@@ -1,6 +1,6 @@
 {
   "name": "pi-until",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Session-scoped shell-condition watches and recurring agent follow-ups for Pi.",
   "type": "module",
   "license": "MIT",
@@ -14,7 +14,7 @@
   "keywords": ["async", "monitor", "pi", "pi-extension", "pi-package", "polling", "recurring"],
   "engines": { "node": ">=22.19.0" },
   "dependencies": {
-    "xstate": "5.33.3"
+    "xstate": "5.33.4"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

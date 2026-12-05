@@ -95,7 +95,7 @@ async function flushRender(): Promise<void> {
 function latestLines(
   widgets: ReturnType<typeof setup>["widgets"],
   width = 120,
-): string[] {
+): readonly string[] {
   const widget = widgets.at(-1);
   if (!widget?.content) return [];
   return widget.content({} as TUI, theme).render(width);

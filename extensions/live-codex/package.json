@@ -1,6 +1,6 @@
 {
   "name": "pi-live-codex",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Realtime gpt-live-1-codex voice frontend for the Pi coding agent",
   "type": "module",
   "license": "MIT",
@@ -35,8 +35,8 @@
     "node": ">=22.19.0"
   },
   "dependencies": {
-    "@oh-my-pi/pi-natives": "18.13.2",
-    "ws": "8.22.0"
+    "@oh-my-pi/pi-natives": "19.4.4",
+    "ws": "8.23.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

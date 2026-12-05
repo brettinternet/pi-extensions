@@ -21,16 +21,19 @@ const DEFAULT_CHECK_TIMEOUT_SECONDS = 30;
 const DEFAULT_UNTIL_TIMEOUT_SECONDS = 86_400;
 const MAX_TIMEOUT_SECONDS = 2_592_000;
 
+const stringEnum = <const T extends readonly string[]>(values: T) =>
+  Type.Unsafe<T[number]>(StringEnum(values));
+
 export const untilParameters = Type.Object(
   {
-    action: StringEnum([
+    action: stringEnum([
       "start",
       "repeat",
       "list",
       "status",
       "complete",
       "cancel",
-    ] as const),
+    ]),
     checkTimeoutSeconds: Type.Optional(
       Type.Number({
         minimum: 1,
@@ -84,7 +87,7 @@ export const untilParameters = Type.Object(
           "Overall watch lifetime in seconds. One-shot defaults to 24 hours; recurring is required. Maximum is 30 days.",
       })
     ),
-    wake: Type.Optional(StringEnum(["agent", "notify"] as const)),
+    wake: Type.Optional(stringEnum(["agent", "notify"])),
   },
   { additionalProperties: false }
 );
