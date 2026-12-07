@@ -92,6 +92,7 @@ export const checkResultSchema = Type.Object(
   {
     code: Type.Number(),
     killed: Type.Boolean(),
+    stdout: Type.Optional(Type.String({ maxLength: 2_500 })),
   },
   { additionalProperties: false }
 );

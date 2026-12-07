@@ -828,4 +828,34 @@ describe("pi-until extension", () => {
       ).toBe(false);
     }
   );
+
+  it("attaches bounded passing stdout to the wake receipt without logging it to telemetry", async () => {
+    const session = new FakeSession();
+    const extension = loadExtension(session);
+    live.push(extension);
+    const { ctx } = session.context();
+
+    await extension.tool(
+      "stdout-watch",
+      {
+        action: "start",
+        condition: `printf '{"matched":["bl-19"]}\n'`,
+        label: "worker check",
+      },
+      new AbortController().signal,
+      undefined,
+      ctx
+    );
+
+    await waitFor(
+      () => {
+        expect(extension.messages).toHaveLength(1);
+      },
+      { timeout: 2_000 }
+    );
+
+    const [sent] = extension.messages;
+    expect(sent?.message.content).toContain("Output:\n{\"matched\":[\"bl-19\"]}");
+    expect(JSON.stringify(extension.telemetry)).not.toContain("bl-19");
+  });
 });

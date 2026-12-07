@@ -1,0 +1,38 @@
+{
+  "name": "pi-herdr-watch",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Event-driven Herdr agent watcher and live status widget for Pi",
+  "keywords": [
+    "herdr",
+    "pi",
+    "pi-extension",
+    "pi-package",
+    "watch"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "*.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brettinternet/pi-extensions.git",
+    "directory": "extensions/herdr-watch"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}

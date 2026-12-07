@@ -64,7 +64,7 @@ Use a durable scheduler for work that must outlive Pi.
 
 ## Safety
 
-Checks run through the shell with Pi's permissions, so installing this grants shell access even when Pi's shell tool is disabled. Use idempotent, side-effect-free commands. Output is discarded, checks time out, and cancellation kills the process group on macOS and Linux. Keep secrets out of conditions, labels, instructions, and context references.
+Checks run through the shell with Pi's permissions, so installing this grants shell access even when Pi's shell tool is disabled. Use idempotent, side-effect-free commands. Stderr is discarded; up to 2 KiB of sanitized trailing stdout from a passing check is attached to the wake receipt. Checks time out, and cancellation kills the process group on macOS and Linux. Keep secrets out of conditions, command output, labels, instructions, and context references.
 
 ## Telemetry
 

@@ -38,6 +38,42 @@ describe("shell condition runner", () => {
     expect(result).toEqual({ code: 0, killed: false });
   });
 
+  it("captures sanitized trailing stdout on passing checks and omits it on failure", async () => {
+    const passing = await runShellCondition(
+      {
+        checkTimeoutMs: 1_000,
+        command: String.raw`printf '\033[32mok\033[0m\tready\n'`,
+        cwd: process.cwd(),
+      },
+      new AbortController().signal
+    );
+    expect(passing).toEqual({ code: 0, killed: false, stdout: "ok\tready" });
+
+    const oversized = await runShellCondition(
+      {
+        checkTimeoutMs: 1_000,
+        command: `python3 -c 'import sys; sys.stdout.write("😀" * 700 + "TAIL")'`,
+        cwd: process.cwd(),
+      },
+      new AbortController().signal
+    );
+    expect(oversized.code).toBe(0);
+    expect(oversized.stdout?.startsWith("...[truncated]\n")).toBe(true);
+    expect(oversized.stdout?.endsWith("TAIL")).toBe(true);
+    expect(oversized.stdout).not.toContain("\uFFFD");
+    expect(Buffer.byteLength(oversized.stdout ?? "")).toBeLessThanOrEqual(2_100);
+
+    const failing = await runShellCondition(
+      {
+        checkTimeoutMs: 1_000,
+        command: "printf 'noise\n'; exit 1",
+        cwd: process.cwd(),
+      },
+      new AbortController().signal
+    );
+    expect(failing).toEqual({ code: 1, killed: false });
+  });
+
   it("marks a per-check timeout as killed and unsuccessful", async () => {
     const result = await runShellCondition(
       {

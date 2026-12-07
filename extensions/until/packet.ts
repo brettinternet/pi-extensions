@@ -4,6 +4,7 @@ export interface RecurringPacketReceipt {
   readonly deliveredAt: number;
   readonly delivery: number;
   readonly expiresAt: number;
+  readonly gateOutput?: string;
   readonly id: string;
   readonly missedTicks: number;
   readonly nextDueAt?: number;
@@ -36,6 +37,9 @@ export const renderRecurringWakePacket = (
     "",
     "## Quick reference",
     snapshot.quickRef,
+    ...(receipt.gateOutput === undefined
+      ? []
+      : ["", "## Gate output", receipt.gateOutput]),
     "",
     "## Receipt",
     `- Watch: \`${receipt.id}\``,

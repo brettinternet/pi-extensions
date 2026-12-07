@@ -111,6 +111,7 @@ const terminalReceiptSchema = Type.Object(
     lastCheckKilled: Type.Optional(Type.Boolean()),
     lastCheckedAt: Type.Optional(Type.String()),
     lastExitCode: Type.Optional(Type.Number()),
+    lastStdout: Type.Optional(Type.String({ maxLength: 2_500 })),
     missedTicks: Type.Number({ minimum: 0 }),
     nextDueAt: Type.Optional(Type.String()),
     quickRef: Type.Optional(Type.String()),
@@ -151,6 +152,7 @@ export interface WatchReceipt {
   readonly lastCheckKilled?: boolean;
   readonly lastCheckedAt?: string;
   readonly lastExitCode?: number;
+  readonly lastStdout?: string;
   readonly missedTicks: number;
   readonly nextDueAt?: string;
   readonly quickRef?: string;
@@ -237,6 +239,9 @@ function toReceipt(record: WatchRecord): WatchReceipt {
         : new Date(facts.lastCheckedAt).toISOString(),
     lastCheckKilled: facts.lastResult?.killed,
     lastExitCode: facts.lastResult?.code,
+    ...(facts.lastResult?.stdout === undefined
+      ? {}
+      : { lastStdout: facts.lastResult.stdout }),
     missedTicks: facts.missedTicks,
     nextDueAt:
       status === "running"
@@ -334,6 +339,9 @@ function receiptText(receipt: WatchReceipt): string {
   if (receipt.lastCheckKilled === true)
     lines.push("Last check was terminated.");
   if (receipt.defect !== undefined) lines.push(`Failure: ${receipt.defect}`);
+  if (receipt.lastStdout !== undefined) {
+    lines.push("Output:", receipt.lastStdout);
+  }
   return lines.join("\n");
 }
 
@@ -637,6 +645,7 @@ export default function piUntil(
             deliveredAt,
             delivery: plannedFacts.deliveries,
             expiresAt: definition.expiresAt,
+            gateOutput: facts.lastResult?.stdout,
             id: facts.id,
             missedTicks: plannedFacts.missedTicks,
             nextDueAt: plannedFacts.nextDueAt,
