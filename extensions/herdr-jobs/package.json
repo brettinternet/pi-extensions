@@ -1,0 +1,39 @@
+{
+  "name": "pi-herdr-jobs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Foreground-visible Herdr background jobs and output monitors for Pi",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "herdr",
+    "pi",
+    "pi-extension",
+    "pi-package",
+    "jobs",
+    "monitor"
+  ],
+  "files": [
+    "*.ts",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brettinternet/pi-extensions.git",
+    "directory": "extensions/herdr-jobs"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}

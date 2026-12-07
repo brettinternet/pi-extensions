@@ -1,0 +1,673 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterEach, describe, expect, test, vi } from "bun:test";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  Theme,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+
+import { diffNewLines } from "../../extensions/herdr-jobs/diff.ts";
+import {
+  registerHerdrJobs,
+  type HerdrJobParameters,
+} from "../../extensions/herdr-jobs/index.ts";
+import {
+  createLocalJobChannelFactory,
+  type JobChannelFactory,
+  type JobControlChannel,
+  type JobLaunchPayload,
+} from "../../extensions/herdr-jobs/runner.ts";
+import {
+  createJobTransport,
+  type HerdrEventEnvelope,
+  type HerdrJobSubscription,
+  type HerdrJobTransport,
+  type HerdrPaneInfo,
+  type HerdrPaneReadResult,
+  type HerdrPaneRect,
+  type HerdrSplitDirection,
+  type HerdrSubscriptionHandlers,
+} from "../../extensions/herdr-jobs/socket.ts";
+import { renderHerdrJobsWidget } from "../../extensions/herdr-jobs/widget.ts";
+
+interface SentMessage {
+  readonly message: {
+    readonly content: string;
+    readonly customType: string;
+    readonly details: Record<string, unknown>;
+    readonly display: boolean;
+  };
+  readonly options: Record<string, unknown>;
+}
+
+const cleanupPaths: string[] = [];
+const activeCleanups: Array<() => void> = [];
+
+afterEach(() => {
+  for (const cleanup of activeCleanups.splice(0)) cleanup();
+  for (const dir of cleanupPaths.splice(0)) {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+async function waitFor(check: () => void, timeoutMs = 1_500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      check();
+      return;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+}
+
+class FakeChannel implements JobControlChannel {
+  readonly launchLine = " /usr/bin/node /tmp/fake/boot.mjs";
+  startedPayload?: JobLaunchPayload;
+  stopped = false;
+  detached = false;
+  stopExitCode: number | null = 143;
+  private exitHandler?: (result: { readonly code: number | null }) => void;
+
+  async waitForConnect(): Promise<void> {}
+
+  async start(payload: JobLaunchPayload): Promise<void> {
+    this.startedPayload = payload;
+  }
+
+  onExit(handler: (result: { readonly code: number | null }) => void): void {
+    this.exitHandler = handler;
+  }
+
+  emitExit(code: number | null): void {
+    this.exitHandler?.({ code });
+  }
+
+  async stop(): Promise<{ readonly code: number | null; readonly confirmed: boolean }> {
+    this.stopped = true;
+    return { code: this.stopExitCode, confirmed: true };
+  }
+
+  detach(): void {
+    this.detached = true;
+  }
+}
+
+class FakeTransport implements HerdrJobTransport {
+  available = true;
+  paneSeq = 1;
+  callerRect: HerdrPaneRect | null = { height: 40, width: 120 };
+  splits: Array<{ cwd: string; direction: HerdrSplitDirection; focus: boolean }> = [];
+  tabs: Array<{ cwd: string; focus: boolean; label: string }> = [];
+  sentInputs: Array<{ keys?: readonly string[]; paneId: string; text?: string }> = [];
+  closedPanes: string[] = [];
+  paneText = new Map<string, string>();
+  paneRevision = new Map<string, number>();
+  openPanes = new Set<string>();
+  subscriptions: Array<{
+    closed: boolean;
+    handlers: HerdrSubscriptionHandlers;
+    requested: readonly HerdrJobSubscription[];
+  }> = [];
+
+  isAvailable(): boolean {
+    return this.available;
+  }
+
+  async getPaneRect(): Promise<HerdrPaneRect | null> {
+    return this.callerRect;
+  }
+
+  async splitPane(options: {
+    readonly cwd: string;
+    readonly direction: HerdrSplitDirection;
+    readonly focus: boolean;
+  }): Promise<HerdrPaneInfo> {
+    this.splits.push(options);
+    const paneId = `w1:p${++this.paneSeq}`;
+    this.openPanes.add(paneId);
+    this.paneText.set(paneId, "");
+    this.paneRevision.set(paneId, 1);
+    return {
+      cwd: options.cwd,
+      focused: options.focus,
+      pane_id: paneId,
+      revision: 1,
+      tab_id: "w1:t1",
+      workspace_id: "w1",
+    };
+  }
+
+  async createTab(options: {
+    readonly cwd: string;
+    readonly focus: boolean;
+    readonly label: string;
+  }): Promise<HerdrPaneInfo> {
+    this.tabs.push(options);
+    const paneId = `w1:p${++this.paneSeq}`;
+    this.openPanes.add(paneId);
+    this.paneText.set(paneId, "");
+    this.paneRevision.set(paneId, 1);
+    return {
+      cwd: options.cwd,
+      focused: options.focus,
+      pane_id: paneId,
+      revision: 1,
+      tab_id: `w1:t${this.paneSeq}`,
+      workspace_id: "w1",
+    };
+  }
+
+  async renamePane(): Promise<void> {}
+
+  async sendInput(
+    paneId: string,
+    input: { readonly keys?: readonly string[]; readonly text?: string }
+  ): Promise<void> {
+    this.sentInputs.push({ keys: input.keys, paneId, text: input.text });
+  }
+
+  async readPane(paneId: string): Promise<HerdrPaneReadResult> {
+    return {
+      pane_id: paneId,
+      revision: this.paneRevision.get(paneId) ?? 1,
+      text: this.paneText.get(paneId) ?? "",
+      truncated: false,
+    };
+  }
+
+  async getPane(paneId: string): Promise<HerdrPaneInfo | null> {
+    if (!this.openPanes.has(paneId)) return null;
+    return {
+      focused: false,
+      pane_id: paneId,
+      revision: this.paneRevision.get(paneId) ?? 1,
+      tab_id: "w1:t1",
+      workspace_id: "w1",
+    };
+  }
+
+  async closePane(paneId: string): Promise<void> {
+    this.openPanes.delete(paneId);
+    this.closedPanes.push(paneId);
+  }
+
+  async subscribe(
+    requested: readonly HerdrJobSubscription[],
+    handlers: HerdrSubscriptionHandlers
+  ) {
+    const entry = { closed: false, handlers, requested };
+    this.subscriptions.push(entry);
+    return {
+      close() {
+        entry.closed = true;
+      },
+    };
+  }
+
+  emit(event: HerdrEventEnvelope): void {
+    for (const entry of this.subscriptions) {
+      if (!entry.closed) entry.handlers.onEvent(event);
+    }
+  }
+}
+
+function createHarness(
+  transport: HerdrJobTransport,
+  channels: FakeChannel[],
+  options?: { closeRaceGraceMs?: number; now?: () => number; outputPollMs?: number }
+) {
+  const hooks = new Map<string, (event: unknown, ctx?: ExtensionContext) => unknown>();
+  const commands = new Map<
+    string,
+    {
+      description: string;
+      getArgumentCompletions?: (prefix: string) => unknown;
+      handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+    }
+  >();
+  let tool: ToolDefinition | undefined;
+  const messages: SentMessage[] = [];
+  const notifications: Array<{ level: string; message: string }> = [];
+  const widgets = new Map<string, unknown>();
+  const setWidget = vi.fn((key: string, factory: unknown) => {
+    if (factory === undefined) widgets.delete(key);
+    else widgets.set(key, factory);
+  });
+
+  const channelFactory: JobChannelFactory = {
+    async create() {
+      const next = channels.shift() ?? new FakeChannel();
+      return next;
+    },
+  };
+
+  const pi = {
+    on(name: string, handler: (event: unknown, ctx?: ExtensionContext) => unknown) {
+      hooks.set(name, handler);
+    },
+    registerCommand(name: string, def: any) {
+      commands.set(name, def);
+    },
+    registerTool(def: ToolDefinition) {
+      tool = def;
+    },
+    sendMessage(message: SentMessage["message"], sendOptions: Record<string, unknown>) {
+      messages.push({ message, options: sendOptions });
+    },
+  } as unknown as ExtensionAPI;
+
+  const ctx = {
+    cwd: "/workspace/project",
+    mode: "tui",
+    ui: {
+      notify(message: string, level = "info") {
+        notifications.push({ level, message });
+      },
+      setWidget,
+    },
+  } as unknown as ExtensionContext;
+
+  const controller = registerHerdrJobs(pi, {
+    channelFactory,
+    closeRaceGraceMs: options?.closeRaceGraceMs ?? 20,
+    env: {
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "w1:p1",
+      HERDR_SOCKET_PATH: "/tmp/herdr.sock",
+      HERDR_WORKSPACE_ID: "w1",
+    },
+    now: options?.now,
+    outputPollMs: options?.outputPollMs ?? 15,
+    transport,
+  });
+  activeCleanups.push(() => controller.cleanup());
+
+  const runTool = async (params: HerdrJobParameters, mode = "tui") => {
+    const context = { ...ctx, mode } as unknown as Parameters<
+      ToolDefinition["execute"]
+    >[4];
+    return tool!.execute(
+      "call-1",
+      params,
+      new AbortController().signal,
+      undefined,
+      context
+    );
+  };
+
+  return { commands, ctx, hooks, messages, notifications, runTool, widgets };
+}
+
+const plainTheme = {
+  bold: (value: string) => value,
+  fg: (_color: string, value: string) => value,
+} as unknown as Theme;
+
+describe("pi-herdr-jobs", () => {
+  test("diffNewLines handles scrollback eviction and repeated identical lines", () => {
+    expect(diffNewLines(["a", "b", "c"], ["a", "b", "c"])).toEqual([]);
+    expect(diffNewLines(["a", "b", "c"], ["b", "c", "d", "FAIL"])).toEqual([
+      "d",
+      "FAIL",
+    ]);
+    // Repeated identical failure line appended after an earlier failure.
+    expect(diffNewLines(["ok", "FAIL"], ["ok", "FAIL", "FAIL"])).toEqual([
+      "FAIL",
+    ]);
+  });
+
+  test("starts a job with auto geometry, captures trailing output before closeOnExit, and wakes with exit code", async () => {
+    const transport = new FakeTransport();
+    transport.callerRect = { height: 50, width: 80 }; // narrow/tall -> split down
+    const channel = new FakeChannel();
+    const { messages, runTool, widgets } = createHarness(transport, [channel]);
+
+    const started = await runTool({
+      action: "start",
+      closeOnExit: true,
+      command: "bun test",
+      label: "tests",
+    });
+
+    expect(transport.splits).toHaveLength(1);
+    expect(transport.splits[0]).toMatchObject({
+      cwd: "/workspace/project",
+      direction: "down",
+      focus: false,
+    });
+    expect(channel.startedPayload).toMatchObject({
+      command: "bun test",
+      printExitStatus: false,
+    });
+    const details = started.details as Record<string, unknown>;
+    const paneId = details.pane_id as string;
+    expect(widgets.has("pi-herdr-jobs")).toBe(true);
+
+    // Output appears in the pane right before exit.
+    transport.paneText.set(paneId, "12 pass\n1 fail\n");
+    channel.emitExit(1);
+
+    await waitFor(() => expect(messages).toHaveLength(1));
+    expect(messages[0]?.options).toEqual({
+      deliverAs: "followUp",
+      triggerTurn: true,
+    });
+    expect(messages[0]?.message.details).toMatchObject({
+      event: "exited",
+      exit_code: 1,
+      pane_closed: true,
+      status: "exited",
+    });
+    expect(messages[0]?.message.content).toContain("1 fail");
+    expect(transport.closedPanes).toEqual([paneId]);
+    // Auto-closed job removes itself from the live widget.
+    expect(widgets.has("pi-herdr-jobs")).toBe(false);
+  });
+
+  test("matchMode=once wakes on first output match while keeping the job running", async () => {
+    const transport = new FakeTransport();
+    const channel = new FakeChannel();
+    const { messages, runTool } = createHarness(transport, [channel]);
+
+    const started = await runTool({
+      action: "start",
+      command: "bun dev",
+      label: "dev server",
+      match: "Listening on",
+      matchMode: "once",
+    });
+    const paneId = (started.details as Record<string, unknown>).pane_id as string;
+
+    transport.emit({
+      data: {
+        matched_line: "Listening on http://localhost:3000",
+        pane_id: paneId,
+        read: { revision: 2, text: "Starting...\nListening on http://localhost:3000\n" },
+      },
+      event: "pane.output_matched",
+    });
+
+    await waitFor(() => expect(messages).toHaveLength(1));
+    expect(messages[0]?.message.details).toMatchObject({
+      event: "output_matched",
+      match_count: 1,
+      matched_lines: ["Listening on http://localhost:3000"],
+      monitor_paused: true,
+      status: "running",
+    });
+
+    // A second matching event is ignored in once mode.
+    transport.emit({
+      data: {
+        matched_line: "Listening on http://localhost:3000",
+        pane_id: paneId,
+        read: { revision: 3, text: "Listening on http://localhost:3000\n" },
+      },
+      event: "pane.output_matched",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(messages).toHaveLength(1);
+  });
+
+  test("matchMode=every deduplicates stale lines, enforces cooldown, and pauses at maxWakes", async () => {
+    let clock = 10_000;
+    const transport = new FakeTransport();
+    const channel = new FakeChannel();
+    const { messages, runTool } = createHarness(transport, [channel], {
+      now: () => clock,
+      outputPollMs: 10,
+    });
+
+    const started = await runTool({
+      action: "start",
+      command: "bun test --watch",
+      cooldownSeconds: 5,
+      label: "watch",
+      matchMode: "every",
+      maxWakes: 2,
+      regex: "FAIL|ERROR",
+    });
+    const paneId = (started.details as Record<string, unknown>).pane_id as string;
+
+    // First failure arrives via Herdr pane.output_matched.
+    const snap1 = "running tests\nFAIL: test A\n";
+    transport.paneText.set(paneId, snap1);
+    transport.emit({
+      data: {
+        matched_line: "FAIL: test A",
+        pane_id: paneId,
+        read: { revision: 2, text: snap1 },
+      },
+      event: "pane.output_matched",
+    });
+
+    await waitFor(() => expect(messages).toHaveLength(1));
+    expect(messages[0]?.message.details).toMatchObject({
+      event: "output_matched",
+      match_count: 1,
+      matched_lines: ["FAIL: test A"],
+      monitor_paused: false,
+    });
+
+    // No new failure -> poll must NOT re-wake on stale "FAIL: test A".
+    clock += 6_000;
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(messages).toHaveLength(1);
+
+    // New failure inside cooldown (only 1s after last wake) is buffered until cooldown expires.
+    clock = 11_000;
+    transport.paneText.set(paneId, `${snap1}ERROR: test B\n`);
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(messages).toHaveLength(1);
+
+    // Once cooldown expires, buffered match wakes and hits maxWakes=2 -> pauses monitor.
+    clock = 16_000;
+    await waitFor(() => expect(messages).toHaveLength(2));
+    expect(messages[1]?.message.details).toMatchObject({
+      event: "output_matched",
+      match_count: 2,
+      matched_lines: ["ERROR: test B"],
+      monitor_paused: true,
+    });
+    expect(messages[1]?.message.content).toContain("maxWakes=2");
+
+    // Further failures do not wake once paused.
+    clock = 30_000;
+    transport.paneText.set(paneId, `${snap1}ERROR: test B\nFAIL: test C\n`);
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(messages).toHaveLength(2);
+  });
+
+  test("stop retains the pane without duplicate wake; close stops and closes; external pane.closed wakes", async () => {
+    const transport = new FakeTransport();
+    const ch1 = new FakeChannel();
+    const ch2 = new FakeChannel();
+    const { messages, runTool } = createHarness(transport, [ch1, ch2]);
+
+    const job1 = (
+      await runTool({ action: "start", command: "sleep 60", label: "s1" })
+    ).details as Record<string, unknown>;
+    const id1 = job1.id as string;
+    const pane1 = job1.pane_id as string;
+
+    const stopped = await runTool({ action: "stop", id: id1 });
+    expect(ch1.stopped).toBe(true);
+    expect(stopped.details).toMatchObject({
+      exit_code: 143,
+      pane_closed: false,
+      status: "stopped",
+      stop_confirmed: true,
+    });
+    expect(transport.closedPanes).toEqual([]);
+    expect(messages).toHaveLength(0);
+
+    await runTool({ action: "close", id: id1 });
+    expect(transport.closedPanes).toEqual([pane1]);
+
+    // Second job closed externally by user in Herdr.
+    const job2 = (
+      await runTool({ action: "start", command: "sleep 60", label: "s2" })
+    ).details as Record<string, unknown>;
+    const pane2 = job2.pane_id as string;
+    transport.emit({ data: { pane_id: pane2 }, event: "pane.closed" });
+
+    await waitFor(() => expect(messages).toHaveLength(1));
+    expect(messages[0]?.message.details).toMatchObject({
+      event: "closed",
+      pane_closed: true,
+      status: "closed",
+    });
+  });
+
+  test("real local bootstrap round-trips exit codes, hides command from launchLine, and stops cleanly", async () => {
+    const factory = createLocalJobChannelFactory();
+
+    // 1. Exact non-zero exit code without exposing command/secrets in launchLine.
+    const ch1 = await factory.create();
+    activeCleanups.push(() => ch1.detach());
+    expect(ch1.launchLine).not.toContain("SUPER_SECRET_TOKEN");
+
+    const proc1 = spawn("/bin/sh", ["-c", ch1.launchLine], { stdio: "ignore" });
+    activeCleanups.push(() => proc1.kill("SIGKILL"));
+
+    await ch1.waitForConnect(5_000);
+    let reportedExit: number | null | undefined;
+    ch1.onExit(({ code }) => {
+      reportedExit = code;
+    });
+    await ch1.start({
+      command: "TOKEN=SUPER_SECRET_TOKEN; exit 7",
+      cwd: process.cwd(),
+      printExitStatus: false,
+    });
+    await waitFor(() => expect(reportedExit).toBe(7), 3_000);
+
+    // 2. Graceful stop terminates a long-running child.
+    const ch2 = await factory.create();
+    activeCleanups.push(() => ch2.detach());
+    const proc2 = spawn("/bin/sh", ["-c", ch2.launchLine], { stdio: "ignore" });
+    activeCleanups.push(() => proc2.kill("SIGKILL"));
+
+    await ch2.waitForConnect(5_000);
+    await ch2.start({
+      command: "sleep 30",
+      cwd: process.cwd(),
+      printExitStatus: false,
+    });
+    const stopResult = await ch2.stop(4_000);
+    expect(stopResult.confirmed).toBe(true);
+    expect(stopResult.code).not.toBe(0);
+  });
+
+  test("round-trips Herdr Unix socket requests and supports /herdr-jobs completions and widget rendering", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-herdr-jobs-test-"));
+    cleanupPaths.push(dir);
+    const socketPath = join(dir, "herdr.sock");
+
+    const server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf-8");
+        let idx = buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          idx = buffer.indexOf("\n");
+          const req = JSON.parse(line) as { id: string; method: string; params: any };
+          if (req.method === "pane.read") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                result: {
+                  read: {
+                    format: "text",
+                    pane_id: req.params.pane_id,
+                    revision: 4,
+                    source: req.params.source,
+                    tab_id: "w1:t1",
+                    text: "hello from herdr\n",
+                    truncated: false,
+                    workspace_id: "w1",
+                  },
+                  type: "pane_read",
+                },
+              })}\n`
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    activeCleanups.push(() => server.close());
+
+    const realTransport = createJobTransport({
+      HERDR_ENV: "1",
+      HERDR_SOCKET_PATH: socketPath,
+    });
+    const read = await realTransport.readPane("w1:p9", { lines: 20 });
+    expect(read).toMatchObject({
+      pane_id: "w1:p9",
+      revision: 4,
+      text: "hello from herdr\n",
+    });
+
+    // Verify /herdr-jobs dynamic completions and widget rendering.
+    const fakeTransport = new FakeTransport();
+    const { commands, runTool } = createHarness(fakeTransport, [
+      new FakeChannel(),
+    ]);
+    const started = (
+      await runTool({ action: "start", command: "bun dev", label: "dev" })
+    ).details as Record<string, unknown>;
+    const jobId = started.id as string;
+
+    const cmd = commands.get("herdr-jobs")!;
+    const subCompletions = cmd.getArgumentCompletions?.("st") as Array<{
+      value: string;
+    }>;
+    expect(subCompletions.map((c) => c.value)).toEqual([
+      "start ",
+      "status",
+      "stop ",
+    ]);
+
+    const idCompletions = cmd.getArgumentCompletions?.("stop ") as Array<{
+      value: string;
+    }>;
+    expect(idCompletions).toEqual([
+      expect.objectContaining({ value: `stop ${jobId}` }),
+    ]);
+
+    const lines = renderHerdrJobsWidget(
+      [
+        {
+          exitCode: null,
+          id: jobId,
+          label: "dev",
+          maxWakes: 5,
+          monitorActive: true,
+          paneId: "w1:p2",
+          startedAt: 1_000,
+          status: "running",
+          wakeCount: 1,
+        },
+      ],
+      16_000,
+      72,
+      plainTheme
+    );
+    expect(lines.join("\n")).toContain("HERDR JOBS");
+    expect(lines.join("\n")).toContain("dev");
+    expect(lines.join("\n")).toContain("[1/5]");
+  });
+});

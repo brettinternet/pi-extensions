@@ -58,6 +58,7 @@
       "./extensions/title/index.ts",
       "./extensions/footer/index.ts",
       "./extensions/agent-state/index.ts",
+      "./extensions/herdr-jobs/index.ts",
       "./extensions/herdr-watch/index.ts",
       "./extensions/until/index.ts"
     ],
