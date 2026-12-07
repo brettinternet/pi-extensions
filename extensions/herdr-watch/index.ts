@@ -23,6 +23,7 @@ import {
 } from "./widget.ts";
 
 const WIDGET_KEY = "pi-herdr-watch";
+const HERDR_WATCH_BUSY_EVENT = "pi-herdr-watch:busy";
 const DEFAULT_TIMEOUT_SECONDS = 1_800;
 const MAX_TIMEOUT_SECONDS = 86_400;
 const DEFAULT_COALESCE_MS = 50;
@@ -313,9 +314,17 @@ export function registerHerdrWatch(
 
   let currentContext: ExtensionContext | undefined;
   let active: ActiveWatch | undefined;
+  let lastBusy = false;
   let generation = 0;
   let widgetMounted = false;
   let requestWidgetRender: (() => void) | undefined;
+
+  const syncBusy = () => {
+    const busy = active !== undefined;
+    if (busy === lastBusy) return;
+    lastBusy = busy;
+    pi.events?.emit(HERDR_WATCH_BUSY_EVENT, busy);
+  };
 
   const unmountWidget = () => {
     if (widgetMounted && currentContext?.mode === "tui") {
@@ -326,6 +335,7 @@ export function registerHerdrWatch(
   };
 
   const syncWidget = () => {
+    syncBusy();
     const ctx = currentContext;
     if (ctx?.mode !== "tui") return;
     if (!active) {
@@ -382,6 +392,7 @@ export function registerHerdrWatch(
     watch.timeoutTimer = undefined;
     watch.subscription?.close();
     watch.subscription = undefined;
+    syncBusy();
     if (!active) unmountWidget();
   };
 

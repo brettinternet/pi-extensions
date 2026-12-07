@@ -964,16 +964,20 @@ describe("loop lifecycle", () => {
     expect(stopping.state()?.status).toBe("stopped");
   });
 
-  test("keeps the iteration alive for until and wait wake-ups", async () => {
+  test("keeps the iteration alive for until, wait, and herdr wake-ups", async () => {
     const harness = createHarness();
     await harness.command.handler("2 check the backlog", harness.context);
     harness.emit("pi-until:busy", true);
     harness.emit("pi-wait:busy", true);
+    harness.emit("pi-herdr-jobs:busy", true);
+    harness.emit("pi-herdr-watch:busy", true);
     await harness.settle();
     expect(harness.prompts).toEqual(["check the backlog"]);
     harness.emit("pi-until:busy", false);
-    expect(harness.prompts).toHaveLength(1);
     harness.emit("pi-wait:busy", false);
+    harness.emit("pi-herdr-jobs:busy", false);
+    expect(harness.prompts).toHaveLength(1);
+    harness.emit("pi-herdr-watch:busy", false);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(harness.prompts).toHaveLength(2);
     expect(harness.state()?.currentIteration).toBe(2);

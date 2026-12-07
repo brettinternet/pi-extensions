@@ -40,6 +40,7 @@ import {
 } from "./widget.ts";
 
 const WIDGET_KEY = "pi-herdr-jobs";
+const HERDR_JOBS_BUSY_EVENT = "pi-herdr-jobs:busy";
 const WIDGET_REFRESH_MS = 1_000;
 const MAX_ACTIVE_JOBS = 16;
 const DEFAULT_READ_LINES = 80;
@@ -395,8 +396,18 @@ export function registerHerdrJobs(
 
   const jobs = new Map<string, ManagedJob>();
   let currentContext: ExtensionContext | undefined;
+  let lastBusy = false;
   let widgetMounted = false;
   let requestWidgetRender: (() => void) | undefined;
+
+  const syncBusy = () => {
+    const busy = [...jobs.values()].some(
+      (job) => job.status === "running" && (job.wakeOnExit || job.monitorActive)
+    );
+    if (busy === lastBusy) return;
+    lastBusy = busy;
+    pi.events?.emit(HERDR_JOBS_BUSY_EVENT, busy);
+  };
 
   const unmountWidget = () => {
     if (widgetMounted && currentContext?.mode === "tui") {
@@ -417,6 +428,7 @@ export function registerHerdrJobs(
   };
 
   const syncWidget = () => {
+    syncBusy();
     const ctx = currentContext;
     if (ctx?.mode !== "tui") return;
     const entries = visibleWidgetJobs();
@@ -471,6 +483,7 @@ export function registerHerdrJobs(
       job.channel.detach();
     }
     jobs.clear();
+    syncBusy();
     unmountWidget();
   };
 

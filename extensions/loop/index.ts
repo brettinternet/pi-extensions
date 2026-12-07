@@ -758,7 +758,12 @@ export default function loopExtension(pi: ExtensionAPI): void {
     if (value.sessionId === identity.id || value.sessionId === identity.file) subagentLifecycleExpected = true;
   });
 
-  for (const channel of ["pi-until:busy", "pi-wait:busy"]) {
+  for (const channel of [
+    "pi-until:busy",
+    "pi-wait:busy",
+    "pi-herdr-jobs:busy",
+    "pi-herdr-watch:busy",
+  ]) {
     pi.events.on(channel, (value) => {
       if (typeof value !== "boolean") return;
       pendingWakes.set(channel, value);
