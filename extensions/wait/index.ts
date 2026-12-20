@@ -42,14 +42,18 @@ export function parseWaitDuration(value: string): number {
   const match = DURATION_PATTERN.exec(value.trim());
   if (!match) throw new Error("duration must look like 30s, 5m, 1h, or 1d");
 
-  const milliseconds = Math.round(Number(match[1]) * DURATION_MULTIPLIERS[match[2]]);
-  if (!Number.isSafeInteger(milliseconds) || milliseconds < 1) {
+  const milliseconds = Number(match[1]) * DURATION_MULTIPLIERS[match[2]];
+  if (!Number.isFinite(milliseconds) || milliseconds < 1) {
     throw new Error("duration must be at least 1ms");
   }
   if (milliseconds > MAX_WAIT_MS) {
     throw new Error("duration must not exceed 24d");
   }
-  return milliseconds;
+  const rounded = Math.round(milliseconds);
+  if (!Number.isSafeInteger(rounded) || rounded < 1) {
+    throw new Error("duration must be at least 1ms");
+  }
+  return rounded;
 }
 
 export function parseWaitCommand(args: string): ParsedWaitCommand {
