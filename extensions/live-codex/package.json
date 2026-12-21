@@ -36,7 +36,7 @@
   },
   "dependencies": {
     "@oh-my-pi/pi-natives": "19.4.4",
-    "ws": "8.23.1"
+    "ws": "8.23.4"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

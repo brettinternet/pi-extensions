@@ -14,7 +14,7 @@
   "keywords": ["async", "monitor", "pi", "pi-extension", "pi-package", "polling", "recurring"],
   "engines": { "node": ">=22.19.0" },
   "dependencies": {
-    "xstate": "5.33.4"
+    "xstate": "5.33.5"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
