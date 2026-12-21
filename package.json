@@ -28,14 +28,14 @@
     "xstate": "5.33.4"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "1.8.0",
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
-    "@earendil-works/pi-tui": "1.8.0",
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-tui": "1.10.0",
     "@types/bun": "latest",
-    "@types/node": "22.20.7",
+    "@types/node": "22.20.8",
     "@types/ws": "latest",
-    "typebox": "1.4.8",
+    "typebox": "1.4.10",
     "typescript": "latest"
   },
   "peerDependencies": {
