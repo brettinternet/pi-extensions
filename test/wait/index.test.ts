@@ -126,6 +126,7 @@ describe("wait parser and formatting", () => {
     expect(parseWaitCommand("")).toEqual({ kind: "status" });
     expect(parseWaitCommand("cancel")).toEqual({ kind: "cancel" });
     expect(() => parseWaitDuration("5")).toThrow("duration");
+    expect(() => parseWaitDuration("0.5ms")).toThrow("1ms");
     expect(() => parseWaitDuration("25d")).toThrow("24d");
   });
 
