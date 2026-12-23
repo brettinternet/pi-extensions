@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import net from "node:net";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
@@ -15,10 +16,75 @@ type StateBridgeOptions = {
   env?: HerdrEnvironment;
   now?: () => number;
   output?: { isTTY?: boolean; write: (sequence: string) => unknown };
+  pid?: number;
   sendRequest?: (request: Record<string, unknown>) => Promise<void>;
 };
 
 const SOURCE = "herdr:pi";
+const OSC7577_TOKEN_PATTERN = /^[A-Za-z0-9_-]{22,64}$/;
+
+function hasControlCharacters(value: string): boolean {
+  for (const character of value) {
+    const point = character.codePointAt(0)!;
+    if (point <= 0x1f || (point >= 0x7f && point <= 0x9f)) return true;
+  }
+  return false;
+}
+
+function isAbsolutePath(value: string): boolean {
+  return (
+    value.startsWith("/") ||
+    /^[A-Za-z]:[\\/]/.test(value) ||
+    value.startsWith("\\\\")
+  );
+}
+
+function signResumeBody(body: string, token: string): string {
+  const mac = createHash("sha256").update(`${body}:${token}`).digest("hex");
+  return `\x1b]7577;${body}:mac=${mac}\x1b\\`;
+}
+
+export function resumeSequence(options: {
+  readonly argv: readonly string[];
+  readonly cwd?: string;
+  readonly pid: number;
+  readonly time: number;
+  readonly token: string;
+}): string | undefined {
+  if (!OSC7577_TOKEN_PATTERN.test(options.token)) return undefined;
+  if (!Number.isInteger(options.pid) || options.pid <= 0) return undefined;
+  if (!Number.isInteger(options.time) || options.time <= 0) return undefined;
+  if (options.argv.length === 0) return undefined;
+  const program = options.argv[0]!;
+  if (!program || (!isAbsolutePath(program) && program.startsWith("-"))) {
+    return undefined;
+  }
+  const encodedArgs: string[] = [];
+  for (const arg of options.argv) {
+    if (hasControlCharacters(arg)) return undefined;
+    encodedArgs.push(Buffer.from(arg, "utf-8").toString("base64"));
+  }
+  let body = `pid=${options.pid}:time=${options.time}:argv=${encodedArgs.join(",")}`;
+  if (
+    options.cwd &&
+    isAbsolutePath(options.cwd) &&
+    !hasControlCharacters(options.cwd)
+  ) {
+    body += `:cwd=${Buffer.from(options.cwd, "utf-8").toString("base64")}`;
+  }
+  return signResumeBody(body, options.token);
+}
+
+export function resumeClearSequence(options: {
+  readonly pid: number;
+  readonly time: number;
+  readonly token: string;
+}): string | undefined {
+  if (!OSC7577_TOKEN_PATTERN.test(options.token)) return undefined;
+  if (!Number.isInteger(options.pid) || options.pid <= 0) return undefined;
+  if (!Number.isInteger(options.time) || options.time <= 0) return undefined;
+  return signResumeBody(`pid=${options.pid}:time=${options.time}:clear=1`, options.token);
+}
 
 function statusSequence(state: AgentState | "clear", message?: string): string {
   let text = "";
@@ -109,11 +175,19 @@ export function registerAgentState(
   const herdrEnabled = env.HERDR_ENV === "1" && !!env.HERDR_SOCKET_PATH && !!paneId;
   const output = options.output ?? process.stdout;
   const oscEnabled = output.isTTY === true;
+  const resumeToken =
+    typeof env.OSC7577_TOKEN === "string" &&
+    OSC7577_TOKEN_PATTERN.test(env.OSC7577_TOKEN)
+      ? env.OSC7577_TOKEN
+      : undefined;
+  const resumeEnabled = oscEnabled && !!resumeToken;
   if (!herdrEnabled && !oscEnabled) return { flush: async () => {} };
 
   const now = options.now ?? Date.now;
+  const pid = options.pid ?? process.pid;
   const send = options.sendRequest ?? ((request) => sendRequest(request, env));
   let rootSession = false;
+  let resumeReported = false;
   let agentActive = false;
   let busyCount = 0;
   let busyLabel: string | undefined;
@@ -180,6 +254,32 @@ export function registerAgentState(
 
   const updateSession = (ctx: ExtensionContext): void => {
     sessionRef = sessionReference(ctx);
+  };
+
+  const publishResume = (ctx: ExtensionContext): void => {
+    if (!rootSession || !resumeEnabled || !resumeToken) return;
+    const time = Math.floor(now() / 1_000);
+    const sessionTarget =
+      sessionRef.agent_session_path ?? sessionRef.agent_session_id;
+    if (!sessionTarget) {
+      if (resumeReported) {
+        const clearSeq = resumeClearSequence({ pid, time, token: resumeToken });
+        if (clearSeq) output.write(clearSeq);
+        resumeReported = false;
+      }
+      return;
+    }
+    const seq = resumeSequence({
+      argv: ["pi", "--session", sessionTarget],
+      cwd: typeof ctx.cwd === "string" ? ctx.cwd : undefined,
+      pid,
+      time,
+      token: resumeToken,
+    });
+    if (seq) {
+      output.write(seq);
+      resumeReported = true;
+    }
   };
 
   const reportSession = async (reason?: string): Promise<void> => {
@@ -253,6 +353,7 @@ export function registerAgentState(
     rootSession = true;
     agentActive = ctx.isIdle() === false;
     updateSession(ctx);
+    publishResume(ctx);
     await reportSession(event.reason);
     publish(true);
   });
@@ -273,9 +374,25 @@ export function registerAgentState(
     publish();
   });
 
-  pi.on("session_shutdown", () => {
-    if (rootSession && oscEnabled) output.write(statusSequence("clear"));
+  pi.on("session_shutdown", (event) => {
+    if (rootSession && oscEnabled) {
+      output.write(statusSequence("clear"));
+      if (
+        resumeEnabled &&
+        resumeToken &&
+        resumeReported &&
+        event?.reason === "quit"
+      ) {
+        const clearSeq = resumeClearSequence({
+          pid,
+          time: Math.floor(now() / 1_000),
+          token: resumeToken,
+        });
+        if (clearSeq) output.write(clearSeq);
+      }
+    }
     rootSession = false;
+    resumeReported = false;
     pending = undefined;
     busyCount = 0;
     blockedCount = 0;

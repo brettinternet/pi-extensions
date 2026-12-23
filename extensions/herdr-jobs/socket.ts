@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import net from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import type { HerdrOutputMatch } from "./diff.ts";
 export type HerdrRuntime = "herdr" | "herdr-core";
 export type HerdrReadSource = "visible" | "recent" | "recent_unwrapped";
 export type HerdrSplitDirection = "right" | "down";
+export type HerdrPlacement = "auto" | "right" | "down" | "tab";
 
 export interface HerdrPaneInfo {
   readonly cwd?: string | null;
@@ -91,8 +93,10 @@ export interface HerdrJobTransport {
   startTerminal?(options: {
     readonly command: string;
     readonly cwd: string;
+    readonly focus?: boolean;
     readonly label: string;
     readonly parent?: string;
+    readonly placement?: HerdrPlacement;
   }): Promise<HerdrPaneInfo>;
   stopTerminal?(paneId: string): Promise<{
     readonly code: number | null;
@@ -108,8 +112,37 @@ export type HerdrEnvironment = Record<string, string | undefined>;
 
 const REQUEST_TIMEOUT_MS = 3_000;
 const SUBSCRIBE_TIMEOUT_MS = 3_000;
+const HERDR_APP_TIMEOUT_MS = 2_500;
 const CANONICAL_RETRY_DEADLINE_MS = 8_000;
 const CANONICAL_RETRY_DELAY_MS = 150;
+
+export interface JobTransportOptions {
+  readonly runHerdrApp?: (args: readonly string[]) => Promise<string | null>;
+}
+
+function shellArgv(command: string): string[] {
+  if (process.platform === "win32") {
+    return [process.env.ComSpec || "cmd.exe", "/d", "/s", "/c", command];
+  }
+  return ["/bin/sh", "-c", command];
+}
+
+function defaultRunHerdrApp(args: readonly string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "herdr-app",
+      [...args],
+      { encoding: "utf-8", timeout: HERDR_APP_TIMEOUT_MS },
+      (error, stdout) => {
+        if (error) {
+          resolve(null);
+          return;
+        }
+        resolve(stdout);
+      }
+    );
+  });
+}
 
 export class HerdrSocketError extends Error {
   readonly code?: string;
@@ -332,8 +365,12 @@ function mapCoreJobEvent(
 }
 
 export function createJobTransport(
-  env: HerdrEnvironment = process.env
+  env: HerdrEnvironment = process.env,
+  transportOptions: JobTransportOptions = {}
 ): HerdrJobTransport {
+  const runHerdrApp = transportOptions.runHerdrApp ?? defaultRunHerdrApp;
+  const appPanesByTerminal = new Map<string, string>();
+
   const resolveTarget = (): {
     readonly endpoint: string;
     readonly runtime: HerdrRuntime;
@@ -359,6 +396,104 @@ export function createJobTransport(
     return requestOnce(endpoint, payload, REQUEST_TIMEOUT_MS);
   };
 
+  const tryStartInHerdrApp = async (options: {
+    readonly command: string;
+    readonly cwd: string;
+    readonly focus?: boolean;
+    readonly label: string;
+    readonly placement?: HerdrPlacement;
+  }): Promise<HerdrPaneInfo | undefined> => {
+    const placement = options.placement ?? "auto";
+    const argv = shellArgv(options.command);
+    const args =
+      placement === "tab"
+        ? [
+            "do",
+            "tab.new",
+            JSON.stringify({
+              argv,
+              focus: Boolean(options.focus),
+              folder: options.cwd,
+              name: options.label,
+            }),
+          ]
+        : [
+            "do",
+            "terminal.open",
+            JSON.stringify({
+              argv,
+              folder: options.cwd,
+              name: options.label,
+              place: placement === "down" ? "down" : "right",
+            }),
+          ];
+
+    const stdout = await runHerdrApp(args);
+    if (!stdout) return undefined;
+    const parsed = parseLine(stdout);
+    if (!parsed || typeof parsed.terminal !== "string" || !parsed.terminal) {
+      return undefined;
+    }
+
+    const terminalId = parsed.terminal;
+    if (typeof parsed.pane === "string" && parsed.pane) {
+      appPanesByTerminal.set(terminalId, parsed.pane);
+    }
+    try {
+      await call("terminal.label", {
+        labels: { "pi.herdr_job": options.label },
+        terminal: terminalId,
+      });
+    } catch {
+      // Non-fatal if labeling fails.
+    }
+
+    return {
+      cwd: options.cwd,
+      focused: Boolean(options.focus),
+      label: options.label,
+      pane_id: terminalId,
+      revision: 0,
+      tab_id: typeof parsed.tab === "string" ? parsed.tab : "",
+      title: options.label,
+      workspace_id: typeof parsed.space === "string" ? parsed.space : "",
+    };
+  };
+
+  const resolveFallbackLabels = async (options: {
+    readonly label: string;
+    readonly parent?: string;
+    readonly placement?: HerdrPlacement;
+  }): Promise<Record<string, string>> => {
+    const labels: Record<string, string> = { "pi.herdr_job": options.label };
+    const placement = options.placement ?? "auto";
+    if (!options.parent || placement === "auto") return labels;
+    try {
+      const response = await call("terminal.get", { terminal: options.parent });
+      const result = response.result;
+      if (!isRecord(result) || !isRecord(result.labels)) return labels;
+      const parentSpace =
+        typeof result.labels["herdr.space"] === "string"
+          ? result.labels["herdr.space"]
+          : undefined;
+      const parentTab =
+        typeof result.labels["herdr.tab"] === "string"
+          ? result.labels["herdr.tab"]
+          : undefined;
+      if (parentSpace) {
+        labels["herdr.space"] = parentSpace;
+        if (placement === "tab") {
+          labels["herdr.tab"] = options.label;
+        } else if (parentTab) {
+          labels["herdr.tab"] = parentTab;
+        }
+      }
+    } catch {
+      // Fall back to plain child terminal labels.
+    }
+    return labels;
+  };
+
   return {
     get runtime() {
       return detectHerdrRuntime(env);
@@ -367,9 +502,13 @@ export function createJobTransport(
     isAvailable: () => detectHerdrRuntime(env) !== undefined,
 
     async startTerminal(options): Promise<HerdrPaneInfo> {
+      const appPane = await tryStartInHerdrApp(options);
+      if (appPane) return appPane;
+
+      const labels = await resolveFallbackLabels(options);
       const response = await call("terminal.run", {
         cwd: options.cwd,
-        labels: { "pi.herdr_job": options.label },
+        labels,
         line: options.command,
         no_notify: true,
         ...(options.parent
@@ -599,6 +738,15 @@ export function createJobTransport(
 
     async closePane(paneId: string): Promise<void> {
       if (resolveTarget().runtime === "herdr-core") {
+        const appPaneId = appPanesByTerminal.get(paneId);
+        if (appPaneId) {
+          appPanesByTerminal.delete(paneId);
+          await runHerdrApp([
+            "do",
+            "pane.close",
+            JSON.stringify({ pane: appPaneId }),
+          ]);
+        }
         try {
           await call("terminal.kill", { terminal: paneId });
         } catch (error) {

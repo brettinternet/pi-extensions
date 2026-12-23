@@ -3,7 +3,7 @@
 Run and monitor observable background commands in Herdr panes or `herdr-core` (`hc`) persistent terminals without blocking Pi. Automatically detects classic Herdr (`HERDR_ENV=1` + `HERDR_SOCKET_PATH`) or `herdr-core` (`HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`).
 
 - Classic Herdr: launches commands in a visible Herdr pane (`auto` split, `right`, `down`, or new `tab`) without stealing focus, delivering exact exit codes over a private Unix control socket without echoing command text into PTY scrollback.
-- `herdr-core`: runs commands natively via `terminal.run`, subscribes to `events.subscribe` for exit codes and lifecycle events, and uses `terminal.read`, `terminal.send`, `terminal.keys`, `terminal.kill`, and `terminal.rm`.
+- `herdr-core`: when `herdr-app` has an open window, creates visible splits/tabs via `herdr-app do` (which also appear in `hc-tui` via shared layout); otherwise falls back to `terminal.run` directly (inheriting `herdr.space`/`herdr.tab` labels for explicit `right`/`down`/`tab` placement in `hc-tui`), subscribes to `events.subscribe` for exit codes and lifecycle events, and uses `terminal.read`, `terminal.send`, `terminal.keys`, `terminal.kill`, and `terminal.rm`.
 - Supports event-driven output monitoring (`match` or `regex`):
   - `matchMode: "once"` wakes when a service becomes ready (e.g. `"Listening on"`).
   - `matchMode: "every"` wakes on newly appended matching lines with scrollback diffing, cooldowns, and `maxWakes` flood protection.

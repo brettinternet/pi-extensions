@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import askUserQuestion from "../../extensions/ask-user-question/index.ts";
@@ -339,5 +340,52 @@ describe("Pi agent state integration", () => {
     expect(reports.map((report) => report.state)).toEqual(["idle", "working"]);
     expect(reports[0].seq).toBe(1_000_001);
     expect(reports[1].seq).toBeGreaterThan(reports[0].seq as number);
+  });
+
+  test("emits signed OSC 7577 resume command on session_start and clears only on quit", async () => {
+    const token = "AbCdEfGhIjKlMnOpQrStUvWx";
+    const writes: string[] = [];
+    const { hooks, ctx } = setup(undefined, () => 1_795_543_200_000, {
+      env: { OSC7577_TOKEN: token },
+      output: { isTTY: true, write: (sequence) => writes.push(sequence) },
+    });
+    const ctxWithCwd = { ...ctx, cwd: "/tmp/project" } as ExtensionContext;
+
+    await hooks.get("session_start")?.({ reason: "startup" }, ctxWithCwd);
+    const resumeWrite = writes.find((w) => w.startsWith("\x1b]7577;"));
+    expect(resumeWrite).toBeDefined();
+    const bodyWithMac = resumeWrite!.slice("\x1b]7577;".length, -"\x1b\\".length);
+    const macIdx = bodyWithMac.lastIndexOf(":mac=");
+    expect(macIdx).toBeGreaterThan(0);
+    const body = bodyWithMac.slice(0, macIdx);
+    const mac = bodyWithMac.slice(macIdx + ":mac=".length);
+    const expectedMac = createHash("sha256").update(`${body}:${token}`).digest("hex");
+    expect(mac).toBe(expectedMac);
+    expect(body).toContain(
+      `argv=${["pi", "--session", "/tmp/pi-session.jsonl"]
+        .map((arg) => Buffer.from(arg).toString("base64"))
+        .join(",")}`,
+    );
+    expect(body).toContain(`cwd=${Buffer.from("/tmp/project").toString("base64")}`);
+
+    // Reload preserves the resume record (no clear=1).
+    writes.length = 0;
+    await hooks.get("session_shutdown")?.({ reason: "reload" }, ctxWithCwd);
+    expect(writes.some((w) => w.startsWith("\x1b]7577;"))).toBe(false);
+
+    // Re-start then quit: emits signed clear=1.
+    await hooks.get("session_start")?.({ reason: "reload" }, ctxWithCwd);
+    writes.length = 0;
+    await hooks.get("session_shutdown")?.({ reason: "quit" }, ctxWithCwd);
+    const clearWrite = writes.find((w) => w.startsWith("\x1b]7577;"));
+    expect(clearWrite).toBeDefined();
+    const clearBodyWithMac = clearWrite!.slice("\x1b]7577;".length, -"\x1b\\".length);
+    const clearMacIdx = clearBodyWithMac.lastIndexOf(":mac=");
+    const clearBody = clearBodyWithMac.slice(0, clearMacIdx);
+    const clearMac = clearBodyWithMac.slice(clearMacIdx + ":mac=".length);
+    expect(clearBody).toContain(":clear=1");
+    expect(clearMac).toBe(
+      createHash("sha256").update(`${clearBody}:${token}`).digest("hex"),
+    );
   });
 });

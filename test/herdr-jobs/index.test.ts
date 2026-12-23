@@ -801,7 +801,9 @@ describe("pi-herdr-jobs", () => {
       HC_TERMINAL_ID: "t1",
       HC_TERMINAL_SOCKET: socketPath,
     };
-    const coreTransport = createJobTransport(coreEnv);
+    const coreTransport = createJobTransport(coreEnv, {
+      runHerdrApp: async () => null,
+    });
     expect(coreTransport.runtime).toBe("herdr-core");
     expect(coreTransport.isAvailable()).toBe(true);
 
@@ -884,5 +886,132 @@ describe("pi-herdr-jobs", () => {
         (call) => call.method === "terminal.rm" && call.params.terminal === "t42"
       )
     ).toBe(true);
+  });
+
+  test("uses herdr-app for visible placement when available and falls back to hc-tui labels otherwise", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-herdr-jobs-app-"));
+    cleanupPaths.push(dir);
+    const socketPath = join(dir, "hc.sock");
+
+    const coreCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf-8");
+        let idx = buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          idx = buffer.indexOf("\n");
+          const req = JSON.parse(line) as {
+            id: string;
+            method: string;
+            params: Record<string, unknown>;
+          };
+          coreCalls.push({ method: req.method, params: req.params });
+          if (req.method === "terminal.label") {
+            socket.write(`${JSON.stringify({ id: req.id, jsonrpc: "2.0", result: {} })}\n`);
+          } else if (req.method === "terminal.get") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  address: "t1",
+                  cwd: "/tmp",
+                  labels: { "herdr.space": "sp1", "herdr.tab": "tb1" },
+                  state: "live",
+                },
+              })}\n`
+            );
+          } else if (req.method === "terminal.run") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  address: "t99",
+                  cwd: req.params.cwd,
+                  labels: req.params.labels ?? {},
+                  state: "live",
+                },
+              })}\n`
+            );
+          } else if (req.method === "terminal.kill") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: { address: req.params.terminal, exit_code: 0, state: "finished" },
+              })}\n`
+            );
+          } else if (req.method === "terminal.rm") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: { removed: req.params.terminal },
+              })}\n`
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    activeCleanups.push(() => server.close());
+
+    const appCalls: Array<readonly string[]> = [];
+    const withApp = createJobTransport(
+      { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socketPath },
+      {
+        runHerdrApp: async (args) => {
+          appCalls.push(args);
+          if (args[1] === "terminal.open") {
+            return JSON.stringify({ pane: "p12", space: "sp1", tab: "tb1", terminal: "t50" });
+          }
+          return JSON.stringify({ ok: true });
+        },
+      }
+    );
+
+    const opened = await withApp.startTerminal!({
+      command: "bun dev",
+      cwd: "/tmp",
+      focus: false,
+      label: "dev",
+      parent: "t1",
+      placement: "down",
+    });
+    expect(opened.pane_id).toBe("t50");
+    expect(appCalls[0]?.[1]).toBe("terminal.open");
+    expect(JSON.parse(appCalls[0]![2]!)).toMatchObject({
+      folder: "/tmp",
+      name: "dev",
+      place: "down",
+    });
+
+    await withApp.closePane("t50");
+    expect(appCalls.some((args) => args[1] === "pane.close")).toBe(true);
+
+    // Without herdr-app, explicit placement inherits parent herdr.space/herdr.tab for hc-tui.
+    const withoutApp = createJobTransport(
+      { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socketPath },
+      { runHerdrApp: async () => null }
+    );
+    const fallback = await withoutApp.startTerminal!({
+      command: "bun test",
+      cwd: "/tmp",
+      label: "tests",
+      parent: "t1",
+      placement: "right",
+    });
+    expect(fallback.pane_id).toBe("t99");
+    const runCall = coreCalls.find((c) => c.method === "terminal.run");
+    expect(runCall?.params.labels).toMatchObject({
+      "herdr.space": "sp1",
+      "herdr.tab": "tb1",
+      "pi.herdr_job": "tests",
+    });
   });
 });

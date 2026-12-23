@@ -902,8 +902,10 @@ export function registerHerdrJobs(
         ? await transport.startTerminal!({
             command,
             cwd,
+            focus,
             label,
             parent: env.HC_TERMINAL_ID,
+            placement,
           })
         : placement === "tab"
           ? await transport.createTab({
