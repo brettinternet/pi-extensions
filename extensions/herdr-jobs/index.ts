@@ -246,7 +246,7 @@ export interface HerdrJobsOptions {
 }
 
 interface ManagedJob {
-  readonly channel: JobControlChannel;
+  readonly channel?: JobControlChannel;
   readonly closeOnExit: boolean;
   closeGraceTimer?: ReturnType<typeof setTimeout>;
   readonly command: string;
@@ -330,8 +330,8 @@ function toWidgetEntry(job: ManagedJob): HerdrJobWidgetEntry {
 
 function buildSubscriptions(job: ManagedJob): HerdrJobSubscription[] {
   const subs: HerdrJobSubscription[] = [
-    { type: "pane.closed" },
-    { type: "pane.exited" },
+    { pane_id: job.paneId, type: "pane.closed" },
+    { pane_id: job.paneId, type: "pane.exited" },
   ];
   if (job.matcher && job.monitorActive && job.wakeCount === 0) {
     subs.push({
@@ -480,11 +480,23 @@ export function registerHerdrJobs(
   const detachAllJobs = () => {
     for (const job of jobs.values()) {
       teardownJobWatchers(job);
-      job.channel.detach();
+      job.channel?.detach();
     }
     jobs.clear();
     syncBusy();
     unmountWidget();
+  };
+
+  const stopJobProcess = async (
+    job: ManagedJob
+  ): Promise<{ readonly code: number | null; readonly confirmed: boolean }> => {
+    if (job.channel) {
+      return job.channel.stop();
+    }
+    if (transport.stopTerminal) {
+      return transport.stopTerminal(job.paneId);
+    }
+    return { code: null, confirmed: false };
   };
 
   const resolveJob = (idInput: string | undefined): ManagedJob => {
@@ -594,18 +606,20 @@ export function registerHerdrJobs(
     );
   };
 
-  const startEveryOutputPoller = (job: ManagedJob) => {
+  const startOutputPoller = (job: ManagedJob, immediate = false) => {
     if (
       job.status !== "running" ||
       !job.monitorActive ||
-      job.matchMode !== "every" ||
       !job.matcher ||
       job.outputPollTimer
     ) {
       return;
     }
     const pollMs =
-      options.outputPollMs ?? Math.max(1_000, Math.min(job.cooldownMs, 2_000));
+      options.outputPollMs ??
+      (job.matchMode === "once"
+        ? 500
+        : Math.max(1_000, Math.min(job.cooldownMs, 2_000)));
 
     const pollOnce = async () => {
       if (job.status !== "running" || !job.monitorActive || !job.matcher) {
@@ -635,10 +649,11 @@ export function registerHerdrJobs(
           }
         }
 
-        if (
-          job.pendingMatchedLines.length > 0 &&
-          now() - job.lastWakeAt >= job.cooldownMs
-        ) {
+        const cooldownReady =
+          job.matchMode === "once" ||
+          job.lastWakeAt === 0 ||
+          now() - job.lastWakeAt >= job.cooldownMs;
+        if (job.pendingMatchedLines.length > 0 && cooldownReady) {
           const batch = job.pendingMatchedLines.splice(0);
           await flushMatchedLines(job, batch, read.text);
         }
@@ -653,6 +668,9 @@ export function registerHerdrJobs(
       void pollOnce();
     }, pollMs);
     job.outputPollTimer.unref?.();
+    if (immediate) {
+      void pollOnce();
+    }
   };
 
   const handleJobExit = async (
@@ -687,7 +705,7 @@ export function registerHerdrJobs(
       job.closeGraceTimer = undefined;
       if (job.status !== "running") return;
       teardownJobWatchers(job);
-      job.channel.detach();
+      job.channel?.detach();
       job.paneClosed = true;
       job.finishedAt = now();
       job.status = "closed";
@@ -709,7 +727,20 @@ export function registerHerdrJobs(
         : undefined;
     if (paneId !== job.paneId) return;
 
-    if (envelope.event === "pane.closed" || envelope.event === "pane.exited") {
+    if (envelope.event === "pane.exited") {
+      if (!job.channel && "exit_code" in envelope.data) {
+        const exitCode =
+          typeof envelope.data.exit_code === "number"
+            ? envelope.data.exit_code
+            : null;
+        void handleJobExit(job, exitCode);
+        return;
+      }
+      handlePaneClosed(job);
+      return;
+    }
+
+    if (envelope.event === "pane.closed") {
       handlePaneClosed(job);
       return;
     }
@@ -748,7 +779,7 @@ export function registerHerdrJobs(
           job.monitorActive &&
           job.matchMode === "every"
         ) {
-          startEveryOutputPoller(job);
+          startOutputPoller(job);
         }
       });
     }
@@ -822,7 +853,7 @@ export function registerHerdrJobs(
     }
     if (!transport.isAvailable()) {
       throw new Error(
-        "herdr_job requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH)"
+        "herdr_job requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH) or herdr-core (HC_TERMINAL_ID / HC_TERMINAL_SOCKET)"
       );
     }
     const command = params.command?.trim();
@@ -859,13 +890,22 @@ export function registerHerdrJobs(
     const closeOnExit = params.closeOnExit ?? false;
     const wakeOnExit = params.wakeOnExit ?? true;
 
-    const channel = await channelFactory.create();
+    const useCoreNative =
+      transport.runtime === "herdr-core" &&
+      typeof transport.startTerminal === "function";
+    const channel = useCoreNative ? undefined : await channelFactory.create();
     let createdPaneId: string | undefined;
     let createdJob: ManagedJob | undefined;
 
     try {
-      const pane =
-        placement === "tab"
+      const pane = useCoreNative
+        ? await transport.startTerminal!({
+            command,
+            cwd,
+            label,
+            parent: env.HC_TERMINAL_ID,
+          })
+        : placement === "tab"
           ? await transport.createTab({
               cwd,
               focus,
@@ -880,10 +920,12 @@ export function registerHerdrJobs(
             });
       createdPaneId = pane.pane_id;
 
-      try {
-        await transport.renamePane(pane.pane_id, label);
-      } catch {
-        // Non-fatal if pane rename fails.
+      if (!useCoreNative) {
+        try {
+          await transport.renamePane(pane.pane_id, label);
+        } catch {
+          // Non-fatal if pane rename fails.
+        }
       }
 
       const id = makeJobId(jobs);
@@ -916,43 +958,49 @@ export function registerHerdrJobs(
         workspaceId: pane.workspace_id,
       };
 
-      await transport.sendInput(pane.pane_id, {
-        keys: ["enter"],
-        text: channel.launchLine,
-      });
-      await channel.waitForConnect(options.connectTimeoutMs);
+      if (channel) {
+        await transport.sendInput(pane.pane_id, {
+          keys: ["enter"],
+          text: channel.launchLine,
+        });
+        await channel.waitForConnect(options.connectTimeoutMs);
 
-      // Snapshot initial pane lines (prompt + launch line) before starting the command
-      // so output monitors only evaluate lines emitted by the command itself.
-      if (job.matcher) {
-        try {
-          const initialRead = await transport.readPane(job.paneId, {
-            lines: 200,
-            source: "recent_unwrapped",
-            stripAnsi: true,
-          });
-          job.lastSnapshotLines = normalizeSnapshotLines(initialRead.text);
-        } catch {
-          job.lastSnapshotLines = [];
+        // Snapshot initial pane lines (prompt + launch line) before starting the command
+        // so output monitors only evaluate lines emitted by the command itself.
+        if (job.matcher) {
+          try {
+            const initialRead = await transport.readPane(job.paneId, {
+              lines: 200,
+              source: "recent_unwrapped",
+              stripAnsi: true,
+            });
+            job.lastSnapshotLines = normalizeSnapshotLines(initialRead.text);
+          } catch {
+            job.lastSnapshotLines = [];
+          }
         }
       }
 
       createdJob = job;
       jobs.set(id, job);
-      channel.onExit(({ code }) => {
+      channel?.onExit(({ code }) => {
         void handleJobExit(job, code);
       });
 
       await connectSubscription(job);
 
-      // Hand the real command over the Unix socket AFTER subscribing to Herdr events:
-      // zero startup-before-subscribe race and zero command text echoed in PTY scrollback.
-      await channel.start({
-        command,
-        cwd,
-        label,
-        printExitStatus: !closeOnExit,
-      });
+      if (channel) {
+        // Hand the real command over the Unix socket AFTER subscribing to Herdr events:
+        // zero startup-before-subscribe race and zero command text echoed in PTY scrollback.
+        await channel.start({
+          command,
+          cwd,
+          label,
+          printExitStatus: !closeOnExit,
+        });
+      } else if (job.matcher && job.monitorActive && job.status === "running") {
+        startOutputPoller(job, true);
+      }
 
       if (params.timeoutSeconds !== undefined && job.status === "running") {
         job.timeoutTimer = setTimeout(() => {
@@ -974,7 +1022,7 @@ export function registerHerdrJobs(
         teardownJobWatchers(createdJob);
         jobs.delete(createdJob.id);
       }
-      channel.detach();
+      channel?.detach();
       if (createdPaneId) {
         await transport.closePane(createdPaneId).catch(() => {});
       }
@@ -1017,7 +1065,7 @@ export function registerHerdrJobs(
       if (params.action === "read") {
         if (!transport.isAvailable()) {
           throw new Error(
-            "herdr_job requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH)"
+            "herdr_job requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH) or herdr-core (HC_TERMINAL_ID / HC_TERMINAL_SOCKET)"
           );
         }
         let targetPaneId = params.paneId?.trim();
@@ -1060,7 +1108,7 @@ export function registerHerdrJobs(
       if (params.action === "send") {
         if (!transport.isAvailable()) {
           throw new Error(
-            "herdr_job requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH)"
+            "herdr_job requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH) or herdr-core (HC_TERMINAL_ID / HC_TERMINAL_SOCKET)"
           );
         }
         const job = resolveJob(params.id);
@@ -1111,7 +1159,7 @@ export function registerHerdrJobs(
         }
         job.stopRequested = true;
         teardownJobWatchers(job);
-        const stopped = await job.channel.stop();
+        const stopped = await stopJobProcess(job);
         const tail = job.paneClosed ? "" : await readTailSafe(job.paneId);
         job.exitCode = stopped.code;
         job.finishedAt = now();
@@ -1140,12 +1188,12 @@ export function registerHerdrJobs(
         if (job.status === "running") {
           job.stopRequested = true;
           teardownJobWatchers(job);
-          await job.channel.stop();
+          await stopJobProcess(job);
           job.status = "stopped";
           job.finishedAt = now();
         } else {
           teardownJobWatchers(job);
-          job.channel.detach();
+          job.channel?.detach();
         }
         if (!job.paneClosed) {
           await transport.closePane(job.paneId);
@@ -1324,7 +1372,7 @@ export function registerHerdrJobs(
           }
           job.stopRequested = true;
           teardownJobWatchers(job);
-          const stopped = await job.channel.stop();
+          const stopped = await stopJobProcess(job);
           job.exitCode = stopped.code;
           job.finishedAt = now();
           job.status = "stopped";
@@ -1340,10 +1388,10 @@ export function registerHerdrJobs(
           if (job.status === "running") {
             job.stopRequested = true;
             teardownJobWatchers(job);
-            await job.channel.stop();
+            await stopJobProcess(job);
           } else {
             teardownJobWatchers(job);
-            job.channel.detach();
+            job.channel?.detach();
           }
           if (!job.paneClosed) {
             await transport.closePane(job.paneId);

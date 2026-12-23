@@ -29,12 +29,14 @@ const MAX_TIMEOUT_SECONDS = 86_400;
 const DEFAULT_COALESCE_MS = 50;
 const WIDGET_REFRESH_MS = 1_000;
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000] as const;
-const LIVE_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+const LIVE_NAME_PATTERN =
+  /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}(?:\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31})?$/;
 
 export const DEFAULT_UNTIL_STATES: readonly HerdrWatchState[] = [
   "blocked",
   "done",
   "idle",
+  "error",
   "unknown",
 ];
 
@@ -58,10 +60,11 @@ export const herdrWatchParameters = Type.Object(
       })
     ),
     names: Type.Optional(
-      Type.Array(Type.String({ minLength: 1, maxLength: 32 }), {
+      Type.Array(Type.String({ minLength: 1, maxLength: 65 }), {
         maxItems: 32,
         minItems: 1,
-        description: "Herdr live agent names to watch (for action=start).",
+        description:
+          "Herdr live agent names or herdr-core terminal names/addresses (e.g. t7, vps/t7) to watch (for action=start).",
       })
     ),
     timeoutSeconds: Type.Optional(
@@ -74,12 +77,12 @@ export const herdrWatchParameters = Type.Object(
     ),
     until: Type.Optional(
       Type.Array(
-        stringEnum(["blocked", "done", "idle", "unknown", "absent"]),
+        stringEnum(["blocked", "done", "idle", "error", "unknown", "absent"]),
         {
-          maxItems: 5,
+          maxItems: 6,
           minItems: 1,
           description:
-            "Agent states that wake Pi (default: blocked, done, idle, unknown; absent always wakes).",
+            "Agent states that wake Pi (default: blocked, done, idle, error, unknown; absent always wakes).",
         }
       )
     ),
@@ -209,14 +212,20 @@ function evaluateAgents(
   ignoreFocused: boolean
 ): Evaluation {
   const byName = new Map<string, HerdrAgentInfo>();
+  const byAddress = new Map<string, HerdrAgentInfo>();
   for (const agent of liveAgents) {
-    if (!agent.name || !names.includes(agent.name)) continue;
-    if (byName.has(agent.name)) {
-      throw new Error(
-        `Multiple Herdr agents share live name ${JSON.stringify(agent.name)}; refusing to guess`
-      );
+    if (agent.name && names.includes(agent.name)) {
+      if (byName.has(agent.name)) {
+        throw new Error(
+          `Multiple Herdr agents share live name ${JSON.stringify(agent.name)}; refusing to guess`
+        );
+      }
+      byName.set(agent.name, agent);
     }
-    byName.set(agent.name, agent);
+    const address = agent.terminal_id ?? agent.pane_id;
+    if (names.includes(address) && !byAddress.has(address)) {
+      byAddress.set(address, agent);
+    }
   }
 
   const agents: Record<string, WatchedAgentSnapshot> = {};
@@ -226,7 +235,7 @@ function evaluateAgents(
   let anyFocused = false;
 
   for (const name of names) {
-    const info = byName.get(name);
+    const info = byName.get(name) ?? byAddress.get(name);
     if (!info) {
       const snapshot: WatchedAgentSnapshot = {
         agent_status: null,
@@ -421,6 +430,7 @@ export function registerHerdrWatch(
       typeof envelope.data.pane_id === "string"
         ? envelope.data.pane_id
         : undefined;
+    if (paneId === "*") return true;
     if (envelope.event === "pane.focused") {
       // Focusing a different pane can unfocus a previously focused watched agent.
       return watch.anyFocused || (paneId !== undefined && watch.paneIds.has(paneId));
@@ -557,7 +567,7 @@ export function registerHerdrWatch(
     }
     if (!transport.isAvailable()) {
       throw new Error(
-        "herdr_watch requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH)"
+        "herdr_watch requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH) or herdr-core (HC_TERMINAL_ID / HC_TERMINAL_SOCKET)"
       );
     }
 

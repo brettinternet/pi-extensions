@@ -1,9 +1,9 @@
 # pi-herdr-jobs
 
-Run and monitor observable background commands in visible Herdr panes without blocking Pi.
+Run and monitor observable background commands in Herdr panes or `herdr-core` (`hc`) persistent terminals without blocking Pi. Automatically detects classic Herdr (`HERDR_ENV=1` + `HERDR_SOCKET_PATH`) or `herdr-core` (`HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`).
 
-- Launches commands in a real Herdr pane (`auto` split, `right`, `down`, or new `tab`) without stealing focus.
-- Delivers exact exit codes and trailing output over a private Unix control socket; the command text is never echoed into shell history or PTY scrollback.
+- Classic Herdr: launches commands in a visible Herdr pane (`auto` split, `right`, `down`, or new `tab`) without stealing focus, delivering exact exit codes over a private Unix control socket without echoing command text into PTY scrollback.
+- `herdr-core`: runs commands natively via `terminal.run`, subscribes to `events.subscribe` for exit codes and lifecycle events, and uses `terminal.read`, `terminal.send`, `terminal.keys`, `terminal.kill`, and `terminal.rm`.
 - Supports event-driven output monitoring (`match` or `regex`):
   - `matchMode: "once"` wakes when a service becomes ready (e.g. `"Listening on"`).
   - `matchMode: "every"` wakes on newly appended matching lines with scrollback diffing, cooldowns, and `maxWakes` flood protection.

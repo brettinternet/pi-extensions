@@ -85,6 +85,9 @@ function statusBadge(agent: WatchedAgentSnapshot, theme: Theme): string {
   if (agent.agent_status === "working") {
     return `${theme.fg("accent", "●")} ${theme.fg("text", agent.name)}${suffix}`;
   }
+  if (agent.agent_status === "error") {
+    return `${theme.fg("error", "✗")} ${theme.fg("error", agent.name)}${suffix}`;
+  }
   return `${theme.fg("error", "?")} ${theme.fg("text", agent.name)}${suffix}`;
 }
 
@@ -96,6 +99,7 @@ function summaryLine(
     absent: 0,
     blocked: 0,
     done: 0,
+    error: 0,
     focused: 0,
     idle: 0,
     unknown: 0,
@@ -120,6 +124,9 @@ function summaryLine(
       case "idle":
         counts.idle += 1;
         break;
+      case "error":
+        counts.error += 1;
+        break;
       default:
         counts.unknown += 1;
         break;
@@ -138,6 +145,9 @@ function summaryLine(
   }
   if (counts.idle > 0) {
     parts.push(theme.fg("muted", `${counts.idle} idle`));
+  }
+  if (counts.error > 0) {
+    parts.push(theme.fg("error", `${counts.error} error`));
   }
   if (counts.unknown > 0) {
     parts.push(theme.fg("error", `${counts.unknown} unknown`));

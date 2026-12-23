@@ -670,4 +670,219 @@ describe("pi-herdr-jobs", () => {
     expect(lines.join("\n")).toContain("dev");
     expect(lines.join("\n")).toContain("[1/5]");
   });
+
+  test("round-trips herdr-core JSON-RPC jobs lifecycle, output match polling, send/read, and exit wake", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-herdr-jobs-core-"));
+    cleanupPaths.push(dir);
+    const socketPath = join(dir, "hc.sock");
+
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let subscriberSocket: net.Socket | undefined;
+    let screenText = "starting server...\n";
+
+    const server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf-8");
+        let idx = buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          idx = buffer.indexOf("\n");
+          const req = JSON.parse(line) as {
+            id: string;
+            jsonrpc: string;
+            method: string;
+            params: Record<string, unknown>;
+          };
+          expect(req.jsonrpc).toBe("2.0");
+          calls.push({ method: req.method, params: req.params });
+
+          if (req.method === "terminal.run") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  address: "t42",
+                  argv: ["sh", "-c", req.params.line],
+                  cols: 200,
+                  created_ms: 1,
+                  cwd: req.params.cwd,
+                  labels: req.params.labels ?? {},
+                  name: null,
+                  rows: 120,
+                  screen: "exact",
+                  state: "live",
+                  title: "",
+                  turn: 0,
+                },
+              })}\n`
+            );
+          } else if (req.method === "events.subscribe") {
+            subscriberSocket = socket;
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  channel: null,
+                  seq: 1,
+                  terminals: [{ address: "t42", state: "live" }],
+                },
+              })}\n`
+            );
+          } else if (req.method === "terminal.read") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: { complete: true, how: "screen", text: screenText },
+              })}\n`
+            );
+          } else if (req.method === "terminal.send") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: { started: null, status: null, turn: 0 },
+              })}\n`
+            );
+          } else if (req.method === "terminal.keys") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: { status: null, turn: 0 },
+              })}\n`
+            );
+          } else if (req.method === "terminal.get") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  address: "t42",
+                  cwd: "/tmp",
+                  labels: {},
+                  state: "live",
+                },
+              })}\n`
+            );
+          } else if (req.method === "terminal.kill") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  address: "t42",
+                  exit_code: 0,
+                  state: "finished",
+                },
+              })}\n`
+            );
+          } else if (req.method === "terminal.rm") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: { removed: "t42" },
+              })}\n`
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    activeCleanups.push(() => server.close());
+
+    const coreEnv = {
+      HC_TERMINAL_ID: "t1",
+      HC_TERMINAL_SOCKET: socketPath,
+    };
+    const coreTransport = createJobTransport(coreEnv);
+    expect(coreTransport.runtime).toBe("herdr-core");
+    expect(coreTransport.isAvailable()).toBe(true);
+
+    const { messages, runTool } = createHarness(coreTransport, [], {
+      outputPollMs: 15,
+    });
+
+    const started = (
+      await runTool({
+        action: "start",
+        closeOnExit: true,
+        command: "bun dev",
+        label: "dev",
+        match: "Listening on",
+        matchMode: "once",
+      })
+    ).details as Record<string, unknown>;
+    const jobId = started.id as string;
+    expect(started.pane_id).toBe("t42");
+    expect(
+      calls.some(
+        (call) =>
+          call.method === "terminal.run" && call.params.line === "bun dev"
+      )
+    ).toBe(true);
+
+    screenText = "starting server...\nListening on http://localhost:3000\n";
+    await waitFor(() => {
+      expect(messages).toHaveLength(1);
+    });
+    expect(messages[0]?.message.details).toMatchObject({
+      event: "output_matched",
+      id: jobId,
+    });
+
+    await runTool({ action: "send", id: jobId, text: "rs" });
+    await runTool({ action: "send", id: jobId, keys: ["ctrl+c"] });
+    expect(
+      calls.some(
+        (call) =>
+          call.method === "terminal.send" &&
+          call.params.terminal === "t42" &&
+          call.params.text === "rs"
+      )
+    ).toBe(true);
+    expect(
+      calls.some(
+        (call) =>
+          call.method === "terminal.keys" &&
+          call.params.terminal === "t42" &&
+          Array.isArray(call.params.keys) &&
+          call.params.keys[0] === "ctrl+c"
+      )
+    ).toBe(true);
+
+    subscriberSocket!.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        method: "event",
+        params: {
+          data: { exit_code: 0, finished_ms: 5, reason: "exited", signal: null },
+          seq: 2,
+          terminal: "t42",
+          type: "finished",
+        },
+      })}\n`
+    );
+
+    await waitFor(() => {
+      expect(messages).toHaveLength(2);
+    });
+    expect(messages[1]?.message.details).toMatchObject({
+      event: "exited",
+      exit_code: 0,
+      id: jobId,
+      pane_closed: true,
+    });
+    expect(
+      calls.some(
+        (call) => call.method === "terminal.rm" && call.params.terminal === "t42"
+      )
+    ).toBe(true);
+  });
 });

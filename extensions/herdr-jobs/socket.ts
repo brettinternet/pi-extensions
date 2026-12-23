@@ -1,7 +1,10 @@
 import net from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 import type { HerdrOutputMatch } from "./diff.ts";
 
+export type HerdrRuntime = "herdr" | "herdr-core";
 export type HerdrReadSource = "visible" | "recent" | "recent_unwrapped";
 export type HerdrSplitDirection = "right" | "down";
 
@@ -29,8 +32,8 @@ export interface HerdrPaneReadResult {
 }
 
 export type HerdrJobSubscription =
-  | { readonly type: "pane.closed" }
-  | { readonly type: "pane.exited" }
+  | { readonly pane_id?: string; readonly type: "pane.closed" }
+  | { readonly pane_id?: string; readonly type: "pane.exited" }
   | {
       readonly lines?: number;
       readonly match: HerdrOutputMatch;
@@ -74,6 +77,7 @@ export interface HerdrJobTransport {
     }
   ): Promise<HerdrPaneReadResult>;
   renamePane(paneId: string, label: string): Promise<void>;
+  readonly runtime?: HerdrRuntime;
   sendInput(
     paneId: string,
     input: { readonly keys?: readonly string[]; readonly text?: string }
@@ -84,6 +88,16 @@ export interface HerdrJobTransport {
     readonly focus: boolean;
     readonly targetPaneId?: string;
   }): Promise<HerdrPaneInfo>;
+  startTerminal?(options: {
+    readonly command: string;
+    readonly cwd: string;
+    readonly label: string;
+    readonly parent?: string;
+  }): Promise<HerdrPaneInfo>;
+  stopTerminal?(paneId: string): Promise<{
+    readonly code: number | null;
+    readonly confirmed: boolean;
+  }>;
   subscribe(
     subscriptions: readonly HerdrJobSubscription[],
     handlers: HerdrSubscriptionHandlers
@@ -111,12 +125,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function normalizeEndpoint(socketPath: string): string {
+  if (process.platform === "win32" && !socketPath.startsWith("\\\\.\\pipe\\")) {
+    return `\\\\.\\pipe\\${socketPath}`;
+  }
+  return socketPath;
+}
+
 export function herdrSocketEndpoint(env: HerdrEnvironment): string | undefined {
   const socketPath = env.HERDR_SOCKET_PATH;
   if (env.HERDR_ENV !== "1" || !socketPath) return undefined;
-  return process.platform === "win32"
-    ? `\\\\.\\pipe\\${socketPath}`
-    : socketPath;
+  return normalizeEndpoint(socketPath);
+}
+
+export function herdrCoreSocketEndpoint(
+  env: HerdrEnvironment
+): string | undefined {
+  const explicit = env.HC_SOCKET?.trim() || env.HC_TERMINAL_SOCKET?.trim();
+  if (explicit) return normalizeEndpoint(explicit);
+  if (!env.HC_TERMINAL_ID?.trim()) return undefined;
+  const session = env.HC_SESSION?.trim() || "default";
+  if (process.platform === "win32") {
+    return `\\\\.\\pipe\\herdr-core-${session}`;
+  }
+  const stateHome =
+    env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
+  return join(stateHome, "herdr-core", session, `${session}.sock`);
+}
+
+export function detectHerdrRuntime(
+  env: HerdrEnvironment
+): HerdrRuntime | undefined {
+  if (herdrSocketEndpoint(env) !== undefined) return "herdr";
+  if (herdrCoreSocketEndpoint(env) !== undefined) return "herdr-core";
+  return undefined;
 }
 
 function nextRequestId(prefix: string): string {
@@ -137,7 +179,12 @@ function parseLine(line: string): Record<string, unknown> | undefined {
 function errorFromResponse(response: Record<string, unknown>): HerdrSocketError {
   const error = response.error;
   if (isRecord(error)) {
-    const code = typeof error.code === "string" ? error.code : undefined;
+    const dataKind =
+      isRecord(error.data) && typeof error.data.kind === "string"
+        ? error.data.kind
+        : undefined;
+    const code =
+      dataKind ?? (typeof error.code === "string" ? error.code : undefined);
     const message =
       typeof error.message === "string"
         ? error.message
@@ -229,35 +276,136 @@ function normalizePaneInfo(raw: unknown): HerdrPaneInfo {
   };
 }
 
+function normalizeCoreTerminalAsPane(
+  raw: unknown,
+  fallbackLabel?: string
+): HerdrPaneInfo {
+  if (!isRecord(raw) || typeof raw.address !== "string") {
+    throw new Error("Unexpected terminal object in herdr-core response");
+  }
+  const labels = isRecord(raw.labels)
+    ? (raw.labels as Record<string, string>)
+    : undefined;
+  return {
+    cwd: typeof raw.cwd === "string" ? raw.cwd : null,
+    focused: false,
+    label:
+      typeof labels?.["pi.herdr_job"] === "string"
+        ? labels["pi.herdr_job"]
+        : typeof raw.name === "string" && raw.name.length > 0
+          ? raw.name
+          : (fallbackLabel ?? null),
+    pane_id: raw.address,
+    revision: 0,
+    tab_id: typeof labels?.["herdr.tab"] === "string" ? labels["herdr.tab"] : "",
+    title:
+      typeof raw.title === "string" && raw.title.length > 0 ? raw.title : null,
+    workspace_id:
+      typeof labels?.["herdr.space"] === "string" ? labels["herdr.space"] : "",
+  };
+}
+
+function mapCoreJobEvent(
+  params: Record<string, unknown>
+): HerdrEventEnvelope | undefined {
+  const type = typeof params.type === "string" ? params.type : undefined;
+  const terminal =
+    typeof params.terminal === "string" ? params.terminal : undefined;
+  if (!terminal) return undefined;
+  const data = isRecord(params.data) ? params.data : {};
+  if (type === "finished") {
+    return {
+      data: {
+        exit_code: typeof data.exit_code === "number" ? data.exit_code : null,
+        pane_id: terminal,
+      },
+      event: "pane.exited",
+    };
+  }
+  if (type === "removed" || type === "lost") {
+    return {
+      data: { pane_id: terminal },
+      event: "pane.closed",
+    };
+  }
+  return undefined;
+}
+
 export function createJobTransport(
   env: HerdrEnvironment = process.env
 ): HerdrJobTransport {
-  const requireEndpoint = (): string => {
-    const endpoint = herdrSocketEndpoint(env);
-    if (!endpoint) {
-      throw new Error(
-        "herdr_job requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH)"
-      );
-    }
-    return endpoint;
+  const resolveTarget = (): {
+    readonly endpoint: string;
+    readonly runtime: HerdrRuntime;
+  } => {
+    const herdr = herdrSocketEndpoint(env);
+    if (herdr) return { endpoint: herdr, runtime: "herdr" };
+    const core = herdrCoreSocketEndpoint(env);
+    if (core) return { endpoint: core, runtime: "herdr-core" };
+    throw new Error(
+      "herdr_job requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH) or herdr-core (HC_TERMINAL_ID / HC_TERMINAL_SOCKET)"
+    );
   };
 
   const call = async (
     method: string,
     params: Record<string, unknown>
   ): Promise<Record<string, unknown>> => {
-    const endpoint = requireEndpoint();
-    return requestOnce(
-      endpoint,
-      { id: nextRequestId(method), method, params },
-      REQUEST_TIMEOUT_MS
-    );
+    const { endpoint, runtime } = resolveTarget();
+    const payload =
+      runtime === "herdr-core"
+        ? { id: nextRequestId(method), jsonrpc: "2.0", method, params }
+        : { id: nextRequestId(method), method, params };
+    return requestOnce(endpoint, payload, REQUEST_TIMEOUT_MS);
   };
 
   return {
-    isAvailable: () => herdrSocketEndpoint(env) !== undefined,
+    get runtime() {
+      return detectHerdrRuntime(env);
+    },
+
+    isAvailable: () => detectHerdrRuntime(env) !== undefined,
+
+    async startTerminal(options): Promise<HerdrPaneInfo> {
+      const response = await call("terminal.run", {
+        cwd: options.cwd,
+        labels: { "pi.herdr_job": options.label },
+        line: options.command,
+        no_notify: true,
+        ...(options.parent
+          ? { caller: options.parent, parent: options.parent }
+          : {}),
+      });
+      return normalizeCoreTerminalAsPane(response.result, options.label);
+    },
+
+    async stopTerminal(paneId: string): Promise<{
+      readonly code: number | null;
+      readonly confirmed: boolean;
+    }> {
+      try {
+        const response = await call("terminal.kill", { terminal: paneId });
+        const result = response.result;
+        if (!isRecord(result)) {
+          return { code: null, confirmed: false };
+        }
+        return {
+          code: typeof result.exit_code === "number" ? result.exit_code : null,
+          confirmed: result.state === "finished",
+        };
+      } catch (error) {
+        if (
+          error instanceof HerdrSocketError &&
+          error.code === "not_found"
+        ) {
+          return { code: null, confirmed: true };
+        }
+        throw error;
+      }
+    },
 
     async getPaneRect(paneId: string): Promise<HerdrPaneRect | null> {
+      if (detectHerdrRuntime(env) === "herdr-core") return null;
       try {
         const response = await call("pane.layout", { pane_id: paneId });
         const result = response.result;
@@ -312,10 +460,44 @@ export function createJobTransport(
     },
 
     async renamePane(paneId: string, label: string): Promise<void> {
+      if (resolveTarget().runtime === "herdr-core") {
+        await call("terminal.label", {
+          labels: { "pi.herdr_job": label },
+          terminal: paneId,
+        });
+        return;
+      }
       await call("pane.rename", { label, pane_id: paneId });
     },
 
     async sendInput(paneId, input): Promise<void> {
+      if (resolveTarget().runtime === "herdr-core") {
+        if (input.text !== undefined) {
+          await call("terminal.send", {
+            force: true,
+            terminal: paneId,
+            text: input.text,
+          });
+          const extraKeys = (input.keys ?? []).filter(
+            (key, index) => !(index === 0 && key.toLowerCase() === "enter")
+          );
+          if (extraKeys.length > 0) {
+            await call("terminal.keys", {
+              keys: extraKeys,
+              terminal: paneId,
+            });
+          }
+          return;
+        }
+        if (input.keys !== undefined && input.keys.length > 0) {
+          await call("terminal.keys", {
+            keys: [...input.keys],
+            terminal: paneId,
+          });
+        }
+        return;
+      }
+
       const params: Record<string, unknown> = { pane_id: paneId };
       if (input.text !== undefined) params.text = input.text;
       if (input.keys !== undefined && input.keys.length > 0) {
@@ -341,6 +523,27 @@ export function createJobTransport(
     },
 
     async readPane(paneId, options): Promise<HerdrPaneReadResult> {
+      if (resolveTarget().runtime === "herdr-core") {
+        const lines =
+          options.source === "visible" ? 0 : (options.lines ?? 80);
+        const response = await call("terminal.read", {
+          lines,
+          terminal: paneId,
+        });
+        const result = response.result;
+        if (!isRecord(result) || typeof result.text !== "string") {
+          throw new Error(
+            "Unexpected terminal.read response from herdr-core"
+          );
+        }
+        return {
+          pane_id: paneId,
+          revision: 0,
+          text: result.text,
+          truncated: result.complete === false,
+        };
+      }
+
       const response = await call("pane.read", {
         format: "text",
         lines: options.lines ?? 80,
@@ -362,6 +565,22 @@ export function createJobTransport(
     },
 
     async getPane(paneId: string): Promise<HerdrPaneInfo | null> {
+      if (resolveTarget().runtime === "herdr-core") {
+        try {
+          const response = await call("terminal.get", { terminal: paneId });
+          if (!isRecord(response.result)) return null;
+          return normalizeCoreTerminalAsPane(response.result);
+        } catch (error) {
+          if (
+            error instanceof HerdrSocketError &&
+            error.code === "not_found"
+          ) {
+            return null;
+          }
+          throw error;
+        }
+      }
+
       try {
         const response = await call("pane.get", { pane_id: paneId });
         const result = response.result;
@@ -379,6 +598,34 @@ export function createJobTransport(
     },
 
     async closePane(paneId: string): Promise<void> {
+      if (resolveTarget().runtime === "herdr-core") {
+        try {
+          await call("terminal.kill", { terminal: paneId });
+        } catch (error) {
+          if (
+            !(
+              error instanceof HerdrSocketError &&
+              error.code === "not_found"
+            )
+          ) {
+            throw error;
+          }
+        }
+        try {
+          await call("terminal.rm", { terminal: paneId });
+        } catch (error) {
+          if (
+            !(
+              error instanceof HerdrSocketError &&
+              error.code === "not_found"
+            )
+          ) {
+            throw error;
+          }
+        }
+        return;
+      }
+
       try {
         await call("pane.close", { pane_id: paneId });
       } catch (error) {
@@ -396,8 +643,11 @@ export function createJobTransport(
       subscriptions: readonly HerdrJobSubscription[],
       handlers: HerdrSubscriptionHandlers
     ): Promise<HerdrSubscriptionHandle> {
-      const endpoint = requireEndpoint();
+      const { endpoint, runtime } = resolveTarget();
       const id = nextRequestId("sub");
+      const targetTerminal = subscriptions.find(
+        (sub) => typeof sub.pane_id === "string" && sub.pane_id.length > 0
+      )?.pane_id;
 
       return new Promise((resolve, reject) => {
         let acked = false;
@@ -445,11 +695,27 @@ export function createJobTransport(
             socket.destroy();
             return;
           }
+          if (runtime === "herdr-core") {
+            socket.write(
+              `${JSON.stringify({
+                id,
+                jsonrpc: "2.0",
+                method: "events.subscribe",
+                params: targetTerminal ? { terminal: targetTerminal } : {},
+              })}\n`
+            );
+            return;
+          }
+          const wireSubscriptions = subscriptions.map((sub) =>
+            sub.type === "pane.closed" || sub.type === "pane.exited"
+              ? { type: sub.type }
+              : sub
+          );
           socket.write(
             `${JSON.stringify({
               id,
               method: "events.subscribe",
-              params: { subscriptions },
+              params: { subscriptions: wireSubscriptions },
             })}\n`
           );
         });
@@ -473,6 +739,43 @@ export function createJobTransport(
                 return;
               }
               const result = parsed.result;
+              if (runtime === "herdr-core") {
+                if (isRecord(result) && Array.isArray(result.terminals)) {
+                  acked = true;
+                  clearTimeout(ackTimer);
+                  resolve(handle);
+                  for (const item of result.terminals) {
+                    if (
+                      isRecord(item) &&
+                      typeof item.address === "string" &&
+                      item.state === "finished" &&
+                      (!targetTerminal || item.address === targetTerminal)
+                    ) {
+                      const exitCode =
+                        typeof item.exit_code === "number"
+                          ? item.exit_code
+                          : null;
+                      const address = item.address;
+                      queueMicrotask(() => {
+                        if (!closedByCaller) {
+                          handlers.onEvent({
+                            data: { exit_code: exitCode, pane_id: address },
+                            event: "pane.exited",
+                          });
+                        }
+                      });
+                    }
+                  }
+                  continue;
+                }
+                reportClose(
+                  new Error(
+                    "Unexpected events.subscribe response from herdr-core"
+                  )
+                );
+                return;
+              }
+
               if (isRecord(result) && result.type === "subscription_started") {
                 acked = true;
                 clearTimeout(ackTimer);
@@ -483,6 +786,14 @@ export function createJobTransport(
                 new Error("Unexpected events.subscribe response from Herdr")
               );
               return;
+            }
+
+            if (runtime === "herdr-core") {
+              if (parsed.method === "event" && isRecord(parsed.params)) {
+                const mapped = mapCoreJobEvent(parsed.params);
+                if (mapped) handlers.onEvent(mapped);
+              }
+              continue;
             }
 
             if (typeof parsed.event === "string" && isRecord(parsed.data)) {

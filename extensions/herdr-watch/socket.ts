@@ -1,10 +1,15 @@
 import net from "node:net";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export type HerdrRuntime = "herdr" | "herdr-core";
 
 export type HerdrAgentStatus =
   | "idle"
   | "working"
   | "blocked"
   | "done"
+  | "error"
   | "unknown";
 
 export type HerdrWatchState = HerdrAgentStatus | "absent";
@@ -47,6 +52,7 @@ export interface HerdrSubscriptionHandlers {
 export interface HerdrTransport {
   isAvailable(): boolean;
   listAgents(): Promise<HerdrAgentInfo[]>;
+  readonly runtime?: HerdrRuntime;
   subscribe(
     subscriptions: readonly HerdrSubscription[],
     handlers: HerdrSubscriptionHandlers
@@ -62,12 +68,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function normalizeEndpoint(socketPath: string): string {
+  if (process.platform === "win32" && !socketPath.startsWith("\\\\.\\pipe\\")) {
+    return `\\\\.\\pipe\\${socketPath}`;
+  }
+  return socketPath;
+}
+
 export function herdrSocketEndpoint(env: HerdrEnvironment): string | undefined {
   const socketPath = env.HERDR_SOCKET_PATH;
   if (env.HERDR_ENV !== "1" || !socketPath) return undefined;
-  return process.platform === "win32"
-    ? `\\\\.\\pipe\\${socketPath}`
-    : socketPath;
+  return normalizeEndpoint(socketPath);
+}
+
+export function herdrCoreSocketEndpoint(
+  env: HerdrEnvironment
+): string | undefined {
+  const explicit = env.HC_SOCKET?.trim() || env.HC_TERMINAL_SOCKET?.trim();
+  if (explicit) return normalizeEndpoint(explicit);
+  if (!env.HC_TERMINAL_ID?.trim()) return undefined;
+  const session = env.HC_SESSION?.trim() || "default";
+  if (process.platform === "win32") {
+    return `\\\\.\\pipe\\herdr-core-${session}`;
+  }
+  const stateHome =
+    env.XDG_STATE_HOME?.trim() || join(homedir(), ".local", "state");
+  return join(stateHome, "herdr-core", session, `${session}.sock`);
+}
+
+export function detectHerdrRuntime(
+  env: HerdrEnvironment
+): HerdrRuntime | undefined {
+  if (herdrSocketEndpoint(env) !== undefined) return "herdr";
+  if (herdrCoreSocketEndpoint(env) !== undefined) return "herdr-core";
+  return undefined;
 }
 
 function nextRequestId(prefix: string): string {
@@ -169,6 +203,7 @@ function normalizeAgent(raw: unknown): HerdrAgentInfo | undefined {
     status === "working" ||
     status === "blocked" ||
     status === "done" ||
+    status === "error" ||
     status === "unknown"
       ? status
       : "unknown";
@@ -193,24 +228,145 @@ function normalizeAgent(raw: unknown): HerdrAgentInfo | undefined {
   };
 }
 
+function normalizeCoreTerminal(raw: unknown): HerdrAgentInfo | undefined {
+  if (!isRecord(raw) || typeof raw.address !== "string") return undefined;
+  const statusObj = isRecord(raw.status) ? raw.status : undefined;
+  const rawState = statusObj?.state;
+  const agent_status: HerdrAgentStatus =
+    rawState === "idle" ||
+    rawState === "working" ||
+    rawState === "blocked" ||
+    rawState === "done" ||
+    rawState === "error"
+      ? rawState
+      : "unknown";
+  const labels = isRecord(raw.labels)
+    ? (raw.labels as Record<string, string>)
+    : undefined;
+  const argv0 =
+    Array.isArray(raw.argv) && typeof raw.argv[0] === "string"
+      ? raw.argv[0]
+      : null;
+  const agent =
+    typeof statusObj?.app === "string"
+      ? statusObj.app
+      : typeof raw.template === "string"
+        ? raw.template
+        : argv0;
+  return {
+    agent,
+    agent_status,
+    focused: false,
+    name:
+      typeof raw.name === "string" && raw.name.length > 0 ? raw.name : null,
+    pane_id: raw.address,
+    state_change_seq:
+      typeof raw.turn === "number" ? raw.turn : undefined,
+    state_labels: labels,
+    tab_id: typeof labels?.["herdr.tab"] === "string" ? labels["herdr.tab"] : "",
+    terminal_id: raw.address,
+    title:
+      typeof raw.title === "string" && raw.title.length > 0 ? raw.title : null,
+    workspace_id:
+      typeof labels?.["herdr.space"] === "string" ? labels["herdr.space"] : "",
+  };
+}
+
+function mapCoreEvent(params: Record<string, unknown>): HerdrEventEnvelope | undefined {
+  const type = typeof params.type === "string" ? params.type : undefined;
+  const terminal =
+    typeof params.terminal === "string" ? params.terminal : undefined;
+  const data = isRecord(params.data) ? params.data : {};
+
+  if (type === "missed") {
+    return {
+      data: { pane_id: "*" },
+      event: "pane.agent_status_changed",
+    };
+  }
+  if (!terminal) return undefined;
+
+  switch (type) {
+    case "status":
+    case "turn":
+      return {
+        data: { ...data, pane_id: terminal },
+        event: "pane.agent_status_changed",
+      };
+    case "finished":
+      return {
+        data: { ...data, pane_id: terminal },
+        event: "pane.exited",
+      };
+    case "removed":
+    case "lost":
+      return {
+        data: { ...data, pane_id: terminal },
+        event: "pane.closed",
+      };
+    case "created":
+    case "restarted":
+      return {
+        data: { ...data, pane_id: terminal },
+        event: "pane.agent_detected",
+      };
+    default:
+      return undefined;
+  }
+}
+
 export function createSocketTransport(
   env: HerdrEnvironment = process.env
 ): HerdrTransport {
-  const requireEndpoint = (): string => {
-    const endpoint = herdrSocketEndpoint(env);
-    if (!endpoint) {
-      throw new Error(
-        "herdr_watch requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH)"
-      );
-    }
-    return endpoint;
+  const resolveTarget = (): {
+    readonly endpoint: string;
+    readonly runtime: HerdrRuntime;
+  } => {
+    const herdr = herdrSocketEndpoint(env);
+    if (herdr) return { endpoint: herdr, runtime: "herdr" };
+    const core = herdrCoreSocketEndpoint(env);
+    if (core) return { endpoint: core, runtime: "herdr-core" };
+    throw new Error(
+      "herdr_watch requires running inside Herdr (HERDR_ENV=1 and HERDR_SOCKET_PATH) or herdr-core (HC_TERMINAL_ID / HC_TERMINAL_SOCKET)"
+    );
   };
 
   return {
-    isAvailable: () => herdrSocketEndpoint(env) !== undefined,
+    get runtime() {
+      return detectHerdrRuntime(env);
+    },
+
+    isAvailable: () => detectHerdrRuntime(env) !== undefined,
 
     async listAgents(): Promise<HerdrAgentInfo[]> {
-      const endpoint = requireEndpoint();
+      const { endpoint, runtime } = resolveTarget();
+      if (runtime === "herdr-core") {
+        const request = {
+          id: nextRequestId("list"),
+          jsonrpc: "2.0",
+          method: "terminal.list",
+          params: { all: false },
+        };
+        let response: Record<string, unknown>;
+        try {
+          response = await requestOnce(endpoint, request, REQUEST_TIMEOUT_MS);
+        } catch {
+          response = await requestOnce(endpoint, request, REQUEST_TIMEOUT_MS);
+        }
+        const result = response.result;
+        if (!isRecord(result) || !Array.isArray(result.terminals)) {
+          throw new Error(
+            "Unexpected terminal.list response from herdr-core socket"
+          );
+        }
+        const agents: HerdrAgentInfo[] = [];
+        for (const item of result.terminals) {
+          const normalized = normalizeCoreTerminal(item);
+          if (normalized) agents.push(normalized);
+        }
+        return agents;
+      }
+
       const request = {
         id: nextRequestId("list"),
         method: "agent.list",
@@ -242,7 +398,7 @@ export function createSocketTransport(
       subscriptions: readonly HerdrSubscription[],
       handlers: HerdrSubscriptionHandlers
     ): Promise<HerdrSubscriptionHandle> {
-      const endpoint = requireEndpoint();
+      const { endpoint, runtime } = resolveTarget();
       const id = nextRequestId("sub");
 
       return new Promise((resolve, reject) => {
@@ -291,13 +447,20 @@ export function createSocketTransport(
             socket.destroy();
             return;
           }
-          socket.write(
-            `${JSON.stringify({
-              id,
-              method: "events.subscribe",
-              params: { subscriptions },
-            })}\n`
-          );
+          const payload =
+            runtime === "herdr-core"
+              ? {
+                  id,
+                  jsonrpc: "2.0",
+                  method: "events.subscribe",
+                  params: {},
+                }
+              : {
+                  id,
+                  method: "events.subscribe",
+                  params: { subscriptions },
+                };
+          socket.write(`${JSON.stringify(payload)}\n`);
         });
 
         socket.on("data", (chunk) => {
@@ -319,7 +482,11 @@ export function createSocketTransport(
                 return;
               }
               const result = parsed.result;
-              if (isRecord(result) && result.type === "subscription_started") {
+              const isValidAck =
+                runtime === "herdr-core"
+                  ? isRecord(result) && Array.isArray(result.terminals)
+                  : isRecord(result) && result.type === "subscription_started";
+              if (isValidAck) {
                 acked = true;
                 clearTimeout(ackTimer);
                 resolve(handle);
@@ -329,6 +496,14 @@ export function createSocketTransport(
                 new Error("Unexpected events.subscribe response from Herdr")
               );
               return;
+            }
+
+            if (runtime === "herdr-core") {
+              if (parsed.method === "event" && isRecord(parsed.params)) {
+                const mapped = mapCoreEvent(parsed.params);
+                if (mapped) handlers.onEvent(mapped);
+              }
+              continue;
             }
 
             if (typeof parsed.event === "string" && isRecord(parsed.data)) {

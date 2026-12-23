@@ -22,7 +22,7 @@ If you already load Agent State through the full `pi-extensions` package or a lo
 
 ## Herdr compatibility
 
-Inside Herdr, the extension additionally reports under `herdr:pi` through its socket API, preserving session identity and restore. After initial session registration, OSC state updates do not wait for socket delivery.
+Inside classic Herdr, the extension additionally reports under `herdr:pi` through its socket API, preserving session identity and restore. After initial session registration, OSC state updates do not wait for socket delivery. Inside `herdr-core` (`hc`), status reporting works natively through OSC 7501 without socket calls.
 
 Herdr's built-in Pi integration (v8) tracks only the parent process, so async work looks idle too early. Uninstall that integration to avoid conflicting state reports:
 

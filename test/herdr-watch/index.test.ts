@@ -427,6 +427,134 @@ describe("pi-herdr-watch", () => {
     ]);
   });
 
+  test("round-trips herdr-core JSON-RPC terminal.list and events.subscribe with error state and addresses", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-herdr-watch-core-"));
+    cleanupPaths.push(dir);
+    const socketPath = join(dir, "hc.sock");
+
+    let liveTerminals: Array<Record<string, unknown>> = [
+      {
+        address: "t7",
+        argv: ["pi"],
+        cols: 200,
+        created_ms: 1,
+        cwd: "/tmp",
+        labels: {},
+        name: "review.1",
+        rows: 120,
+        screen: "exact",
+        state: "live",
+        status: { app: "pi", state: "working" },
+        turn: 1,
+      },
+      {
+        address: "vps/t3",
+        argv: ["claude"],
+        cols: 200,
+        created_ms: 1,
+        cwd: "/srv",
+        labels: {},
+        name: null,
+        rows: 120,
+        screen: "exact",
+        state: "live",
+        status: { app: "claude", state: "working" },
+        turn: 2,
+      },
+    ];
+    let subscriberSocket: net.Socket | undefined;
+
+    const server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf-8");
+        let idx = buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          idx = buffer.indexOf("\n");
+          const req = JSON.parse(line) as {
+            id: string;
+            jsonrpc: string;
+            method: string;
+          };
+          expect(req.jsonrpc).toBe("2.0");
+          if (req.method === "terminal.list") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  hidden_finished: 0,
+                  machines: [],
+                  terminals: liveTerminals,
+                },
+              })}\n`
+            );
+          } else if (req.method === "events.subscribe") {
+            subscriberSocket = socket;
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: { channel: null, seq: 10, terminals: liveTerminals },
+              })}\n`
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    activeCleanups.push(() => server.close());
+
+    const transport = createSocketTransport({
+      HC_TERMINAL_ID: "t1",
+      HC_TERMINAL_SOCKET: socketPath,
+    });
+    expect(transport.runtime).toBe("herdr-core");
+    expect(transport.isAvailable()).toBe(true);
+
+    const { messages, runTool } = createHarness(transport);
+    const started = await runTool({
+      action: "start",
+      names: ["review.1", "vps/t3"],
+    });
+    expect(started.details).toMatchObject({ watching: true });
+    await waitFor(() => {
+      expect(subscriberSocket).toBeDefined();
+    });
+
+    liveTerminals = [
+      { ...liveTerminals[0], status: { app: "pi", state: "error" }, turn: 2 },
+      liveTerminals[1]!,
+    ];
+    subscriberSocket!.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        method: "event",
+        params: {
+          data: { status: { app: "pi", state: "error" } },
+          seq: 11,
+          terminal: "t7",
+          type: "status",
+        },
+      })}\n`
+    );
+
+    await waitFor(() => {
+      expect(messages).toHaveLength(1);
+    });
+    const details = messages[0]?.message.details as WatchResultPayload;
+    expect(details.matched).toEqual([
+      expect.objectContaining({
+        event: "error",
+        name: "review.1",
+        pane_id: "t7",
+      }),
+    ]);
+  });
+
   test("renders live widget states and supports /herdr-watch completions and subcommands", async () => {
     const lines = renderHerdrWatchWidget(
       {

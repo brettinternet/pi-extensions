@@ -1,15 +1,15 @@
 # pi-herdr-watch
 
-Event-driven watcher for sibling Herdr agents over the Herdr Unix socket, with a live status widget above the Pi editor.
+Event-driven watcher for sibling Herdr or `herdr-core` (`hc`) agents over the runtime Unix socket, with a live status widget above the Pi editor. Automatically detects classic Herdr (`HERDR_ENV=1` + `HERDR_SOCKET_PATH`) or `herdr-core` (`HC_TERMINAL_ID` / `HC_TERMINAL_SOCKET`).
 
 ## Tool
 
 ```ts
 herdr_watch({
   action: "start",
-  names: ["bl-19", "bl-20", "bl-21"],
-  until: ["blocked", "done", "idle", "unknown"], // absent always wakes
-  ignoreFocused: true, // default: avoid spinning on panes the user is viewing
+  names: ["bl-19", "bl-20", "vps/t3"], // live agent names or herdr-core terminal names/addresses
+  until: ["blocked", "done", "idle", "error", "unknown"], // absent always wakes
+  ignoreFocused: true, // default: avoid spinning on panes the user is viewing (classic Herdr)
   timeoutSeconds: 1800,
   label: "workers",
 });
