@@ -71,18 +71,42 @@ export default function askUserQuestion(pi: ExtensionAPI): void {
       if (!combined.aborted) { state.result = value; persist(state); }
       return value;
     };
+    const remoteAbort = new AbortController();
+    const uiSignal = AbortSignal.any([combined, remoteAbort.signal]);
+    let remoteValue: Result | undefined;
+    const resolveRemote = (value: Result): boolean => {
+      if (remoteValue || combined.aborted) return false;
+      remoteValue = complete(value);
+      remoteAbort.abort();
+      return true;
+    };
     const blocked = ctx.mode === "tui" && !combined.aborted;
-    if (blocked) pi.events.emit("herdr:blocked", { active: true, scope: "root", label: "Waiting for user" });
+    if (blocked) pi.events?.emit("herdr:blocked", { active: true, scope: "root", label: "Waiting for user" });
+    const opened = !combined.aborted;
+    if (opened) {
+      pi.events?.emit("ask-user-question:open", {
+        toolCallId: state.toolCallId,
+        questions: state.questions,
+        signal: combined,
+        resolveRemote,
+      });
+    }
     try {
       if (combined.aborted) return;
       const value = ctx.mode === "tui"
         ? await ctx.ui.custom<Result>((tui, theme, keys, done) => new Questionnaire(state.questions, tui, theme,
-          (value) => done(complete(value)), combined, keys, state.snapshot, checkpoint))
-        : complete(await askNative(state.questions, ctx, combined, state.snapshot, checkpoint));
-      return combined.aborted ? undefined : value;
+          (value) => done(remoteValue ?? complete(value)), uiSignal, keys, state.snapshot, checkpoint))
+        : await askNative(state.questions, ctx, uiSignal, state.snapshot, checkpoint).then((value) => remoteValue ?? complete(value));
+      return remoteValue ?? (combined.aborted ? undefined : value);
     } finally {
       if (active === controller) active = undefined;
-      if (blocked) pi.events.emit("herdr:blocked", { active: false, scope: "root" });
+      if (opened) {
+        pi.events?.emit("ask-user-question:close", {
+          toolCallId: state.toolCallId,
+          resolvedBy: remoteValue ? "remote" : "local",
+        });
+      }
+      if (blocked) pi.events?.emit("herdr:blocked", { active: false, scope: "root" });
     }
   }
 
