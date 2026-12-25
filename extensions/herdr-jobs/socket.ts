@@ -120,11 +120,78 @@ export interface JobTransportOptions {
   readonly runHerdrApp?: (args: readonly string[]) => Promise<string | null>;
 }
 
+interface HerdrAppOrigin {
+  readonly paneId?: string;
+  readonly spaceId?: string;
+  readonly tabId?: string;
+}
+
 function shellArgv(command: string): string[] {
   if (process.platform === "win32") {
     return [process.env.ComSpec || "cmd.exe", "/d", "/s", "/c", command];
   }
   return ["/bin/sh", "-c", command];
+}
+
+function shellArgvInDir(command: string, cwd: string): string[] {
+  if (process.platform === "win32") {
+    const escapedCwd = cwd.replace(/"/g, '""');
+    return [
+      process.env.ComSpec || "cmd.exe",
+      "/d",
+      "/s",
+      "/c",
+      `cd /d "${escapedCwd}" && ${command}`,
+    ];
+  }
+  return [
+    "/bin/sh",
+    "-c",
+    'cd -- "$1" && exec /bin/sh -c "$2"',
+    "sh",
+    cwd,
+    command,
+  ];
+}
+
+function findOriginInAppLs(
+  lsData: Record<string, unknown>,
+  terminalId: string
+): HerdrAppOrigin | undefined {
+  const spaces = lsData.spaces;
+  if (!Array.isArray(spaces)) return undefined;
+
+  let subAgentMatch: HerdrAppOrigin | undefined;
+
+  for (const space of spaces) {
+    if (!isRecord(space) || typeof space.id !== "string") continue;
+    const tabs = space.tabs;
+    if (!Array.isArray(tabs)) continue;
+    for (const tab of tabs) {
+      if (!isRecord(tab) || typeof tab.id !== "string") continue;
+      const terminals = tab.terminals;
+      if (!Array.isArray(terminals)) continue;
+      for (const term of terminals) {
+        if (!isRecord(term)) continue;
+        const paneId =
+          typeof term.pane === "string" && term.pane.length > 0
+            ? term.pane
+            : undefined;
+        if (term.terminal === terminalId) {
+          return { paneId, spaceId: space.id, tabId: tab.id };
+        }
+        if (
+          !subAgentMatch &&
+          Array.isArray(term.sub_agents) &&
+          term.sub_agents.includes(terminalId)
+        ) {
+          subAgentMatch = { paneId, spaceId: space.id, tabId: tab.id };
+        }
+      }
+    }
+  }
+
+  return subAgentMatch;
 }
 
 function defaultRunHerdrApp(args: readonly string[]): Promise<string | null> {
@@ -396,48 +463,170 @@ export function createJobTransport(
     return requestOnce(endpoint, payload, REQUEST_TIMEOUT_MS);
   };
 
+  const resolveHerdrAppOrigin = async (
+    parent?: string
+  ): Promise<{
+    readonly appAvailable: boolean;
+    readonly origin?: HerdrAppOrigin;
+  }> => {
+    if (!parent) return { appAvailable: true };
+
+    const lsOut = await runHerdrApp(["ls"]);
+    if (lsOut === null) return { appAvailable: false };
+
+    const lsData = parseLine(lsOut);
+    if (lsData) {
+      const found = findOriginInAppLs(lsData, parent);
+      if (found) return { appAvailable: true, origin: found };
+    }
+
+    try {
+      const response = await call("terminal.get", { terminal: parent });
+      const result = response.result;
+      if (isRecord(result)) {
+        if (lsData && typeof result.parent === "string" && result.parent) {
+          const fromParent = findOriginInAppLs(lsData, result.parent);
+          if (fromParent) return { appAvailable: true, origin: fromParent };
+        }
+        if (isRecord(result.labels)) {
+          const spaceId =
+            typeof result.labels["herdr.space"] === "string" &&
+            result.labels["herdr.space"].length > 0
+              ? result.labels["herdr.space"]
+              : undefined;
+          const tabId =
+            typeof result.labels["herdr.tab"] === "string" &&
+            result.labels["herdr.tab"].length > 0
+              ? result.labels["herdr.tab"]
+              : undefined;
+          if (spaceId) {
+            return { appAvailable: true, origin: { spaceId, tabId } };
+          }
+        }
+      }
+    } catch {
+      // Non-fatal; fall back to default placement.
+    }
+
+    return { appAvailable: true };
+  };
+
   const tryStartInHerdrApp = async (options: {
     readonly command: string;
     readonly cwd: string;
     readonly focus?: boolean;
     readonly label: string;
+    readonly parent?: string;
     readonly placement?: HerdrPlacement;
   }): Promise<HerdrPaneInfo | undefined> => {
+    const { appAvailable, origin } = await resolveHerdrAppOrigin(
+      options.parent
+    );
+    if (!appAvailable) return undefined;
+
     const placement = options.placement ?? "auto";
     const argv = shellArgv(options.command);
-    const args =
-      placement === "tab"
-        ? [
-            "do",
-            "tab.new",
-            JSON.stringify({
-              argv,
-              focus: Boolean(options.focus),
-              folder: options.cwd,
-              name: options.label,
-            }),
-          ]
-        : [
-            "do",
-            "terminal.open",
-            JSON.stringify({
-              argv,
-              folder: options.cwd,
-              name: options.label,
-              place: placement === "down" ? "down" : "right",
-            }),
-          ];
 
-    const stdout = await runHerdrApp(args);
-    if (!stdout) return undefined;
-    const parsed = parseLine(stdout);
+    const openTab = async (
+      spaceId?: string
+    ): Promise<Record<string, unknown> | undefined> => {
+      const stdout = await runHerdrApp([
+        "do",
+        "tab.new",
+        JSON.stringify({
+          argv,
+          focus: Boolean(options.focus),
+          folder: options.cwd,
+          name: options.label,
+          ...(spaceId ? { space: spaceId } : {}),
+        }),
+      ]);
+      if (!stdout) return undefined;
+      const parsed = parseLine(stdout);
+      return parsed && typeof parsed.terminal === "string" && parsed.terminal
+        ? parsed
+        : undefined;
+    };
+
+    let parsed: Record<string, unknown> | undefined;
+    let usedSplit = false;
+
+    if (placement === "tab") {
+      parsed = await openTab(origin?.spaceId);
+    } else if (origin?.paneId) {
+      const stdout = await runHerdrApp([
+        "do",
+        "pane.split",
+        JSON.stringify({
+          argv: shellArgvInDir(options.command, options.cwd),
+          direction: placement === "down" ? "down" : "right",
+          pane: origin.paneId,
+        }),
+      ]);
+      if (stdout) {
+        const splitParsed = parseLine(stdout);
+        if (
+          splitParsed &&
+          typeof splitParsed.terminal === "string" &&
+          splitParsed.terminal
+        ) {
+          parsed = splitParsed;
+          usedSplit = true;
+        }
+      }
+      if (!parsed && origin.spaceId) {
+        parsed = await openTab(origin.spaceId);
+      }
+    } else if (origin?.spaceId) {
+      parsed = await openTab(origin.spaceId);
+    } else {
+      const stdout = await runHerdrApp([
+        "do",
+        "terminal.open",
+        JSON.stringify({
+          argv,
+          folder: options.cwd,
+          name: options.label,
+          place: placement === "down" ? "down" : "right",
+        }),
+      ]);
+      if (stdout) {
+        const openParsed = parseLine(stdout);
+        if (
+          openParsed &&
+          typeof openParsed.terminal === "string" &&
+          openParsed.terminal
+        ) {
+          parsed = openParsed;
+        }
+      }
+    }
+
     if (!parsed || typeof parsed.terminal !== "string" || !parsed.terminal) {
       return undefined;
     }
 
     const terminalId = parsed.terminal;
-    if (typeof parsed.pane === "string" && parsed.pane) {
-      appPanesByTerminal.set(terminalId, parsed.pane);
+    const paneId =
+      typeof parsed.pane === "string" && parsed.pane ? parsed.pane : undefined;
+    if (paneId) {
+      appPanesByTerminal.set(terminalId, paneId);
+    }
+    if (usedSplit && paneId) {
+      if (options.label) {
+        await runHerdrApp([
+          "do",
+          "pane.rename",
+          JSON.stringify({ name: options.label, pane: paneId }),
+        ]);
+      }
+      if (options.focus) {
+        await runHerdrApp([
+          "do",
+          "pane.focus",
+          JSON.stringify({ pane: paneId }),
+        ]);
+      }
     }
     try {
       await call("terminal.label", {
@@ -454,9 +643,17 @@ export function createJobTransport(
       label: options.label,
       pane_id: terminalId,
       revision: 0,
-      tab_id: typeof parsed.tab === "string" ? parsed.tab : "",
+      tab_id:
+        typeof parsed.tab === "string" && parsed.tab
+          ? parsed.tab
+          : usedSplit
+            ? (origin?.tabId ?? "")
+            : "",
       title: options.label,
-      workspace_id: typeof parsed.space === "string" ? parsed.space : "",
+      workspace_id:
+        typeof parsed.space === "string" && parsed.space
+          ? parsed.space
+          : (origin?.spaceId ?? ""),
     };
   };
 

@@ -961,14 +961,58 @@ describe("pi-herdr-jobs", () => {
     await new Promise<void>((resolve) => server.listen(socketPath, resolve));
     activeCleanups.push(() => server.close());
 
+    const appLsPayload = {
+      spaces: [
+        {
+          active: true,
+          id: "sp_focused",
+          name: "other-space",
+          tabs: [
+            {
+              active: true,
+              id: "tb_focused",
+              terminals: [
+                { pane: "p_focused", sub_agents: [], terminal: "t_other" },
+              ],
+            },
+          ],
+        },
+        {
+          active: false,
+          id: "sp1",
+          name: "origin-space",
+          tabs: [
+            {
+              active: true,
+              id: "tb1",
+              terminals: [
+                { pane: "p1", sub_agents: ["t1_sub"], terminal: "t1" },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
     const appCalls: Array<readonly string[]> = [];
     const withApp = createJobTransport(
       { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socketPath },
       {
         runHerdrApp: async (args) => {
           appCalls.push(args);
-          if (args[1] === "terminal.open") {
-            return JSON.stringify({ pane: "p12", space: "sp1", tab: "tb1", terminal: "t50" });
+          if (args[0] === "ls") {
+            return JSON.stringify(appLsPayload);
+          }
+          if (args[1] === "pane.split") {
+            return JSON.stringify({ pane: "p12", terminal: "t50" });
+          }
+          if (args[1] === "tab.new") {
+            return JSON.stringify({
+              pane: "p13",
+              space: "sp1",
+              tab: "tb2",
+              terminal: "t51",
+            });
           }
           return JSON.stringify({ ok: true });
         },
@@ -984,15 +1028,101 @@ describe("pi-herdr-jobs", () => {
       placement: "down",
     });
     expect(opened.pane_id).toBe("t50");
-    expect(appCalls[0]?.[1]).toBe("terminal.open");
-    expect(JSON.parse(appCalls[0]![2]!)).toMatchObject({
-      folder: "/tmp",
-      name: "dev",
-      place: "down",
+    expect(opened.workspace_id).toBe("sp1");
+    expect(opened.tab_id).toBe("tb1");
+    const splitCall = appCalls.find((args) => args[1] === "pane.split");
+    expect(splitCall).toBeDefined();
+    expect(JSON.parse(splitCall![2]!)).toMatchObject({
+      direction: "down",
+      pane: "p1",
     });
+    const renameCall = appCalls.find((args) => args[1] === "pane.rename");
+    expect(renameCall).toBeDefined();
+    expect(JSON.parse(renameCall![2]!)).toEqual({ name: "dev", pane: "p12" });
+    expect(appCalls.some((args) => args[1] === "pane.focus")).toBe(false);
+    expect(appCalls.some((args) => args[1] === "terminal.open")).toBe(false);
 
     await withApp.closePane("t50");
     expect(appCalls.some((args) => args[1] === "pane.close")).toBe(true);
+
+    // placement="tab" targets the originating agent's space rather than the focused space.
+    appCalls.length = 0;
+    const tabbed = await withApp.startTerminal!({
+      command: "bun dev",
+      cwd: "/tmp",
+      focus: false,
+      label: "dev-tab",
+      parent: "t1",
+      placement: "tab",
+    });
+    expect(tabbed.pane_id).toBe("t51");
+    expect(tabbed.workspace_id).toBe("sp1");
+    expect(tabbed.tab_id).toBe("tb2");
+    const tabCall = appCalls.find((args) => args[1] === "tab.new");
+    expect(tabCall).toBeDefined();
+    expect(JSON.parse(tabCall![2]!)).toMatchObject({
+      focus: false,
+      folder: "/tmp",
+      name: "dev-tab",
+      space: "sp1",
+    });
+
+    // Sub-agents listed under a parent terminal resolve to that parent's pane and space.
+    appCalls.length = 0;
+    const fromSubAgent = await withApp.startTerminal!({
+      command: "bun test",
+      cwd: "/tmp",
+      focus: true,
+      label: "sub-test",
+      parent: "t1_sub",
+      placement: "right",
+    });
+    expect(fromSubAgent.pane_id).toBe("t50");
+    const subSplitCall = appCalls.find((args) => args[1] === "pane.split");
+    expect(JSON.parse(subSplitCall![2]!)).toMatchObject({
+      direction: "right",
+      pane: "p1",
+    });
+    expect(appCalls.some((args) => args[1] === "pane.focus")).toBe(true);
+
+    // If the originating terminal is not in `herdr-app ls`, fall back to its `herdr.space` label via tab.new.
+    const labelOnlyCalls: Array<readonly string[]> = [];
+    const withLabelFallback = createJobTransport(
+      { HC_TERMINAL_ID: "t_unlisted", HC_TERMINAL_SOCKET: socketPath },
+      {
+        runHerdrApp: async (args) => {
+          labelOnlyCalls.push(args);
+          if (args[0] === "ls") return JSON.stringify({ spaces: [] });
+          if (args[1] === "tab.new") {
+            return JSON.stringify({
+              pane: "p14",
+              space: "sp1",
+              tab: "tb3",
+              terminal: "t52",
+            });
+          }
+          return JSON.stringify({ ok: true });
+        },
+      }
+    );
+    const labelOpened = await withLabelFallback.startTerminal!({
+      command: "bun test",
+      cwd: "/tmp",
+      focus: false,
+      label: "label-fallback",
+      parent: "t_unlisted",
+      placement: "right",
+    });
+    expect(labelOpened.pane_id).toBe("t52");
+    expect(labelOpened.workspace_id).toBe("sp1");
+    expect(labelOnlyCalls.some((args) => args[1] === "terminal.open")).toBe(false);
+    const labelTabCall = labelOnlyCalls.find((args) => args[1] === "tab.new");
+    expect(JSON.parse(labelTabCall![2]!)).toMatchObject({
+      focus: false,
+      folder: "/tmp",
+      name: "label-fallback",
+      space: "sp1",
+    });
 
     // Without herdr-app, explicit placement inherits parent herdr.space/herdr.tab for hc-tui.
     const withoutApp = createJobTransport(
