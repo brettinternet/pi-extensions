@@ -23,6 +23,7 @@ import {
   type JobChannelFactory,
   type JobControlChannel,
 } from "./runner.ts";
+import { renderHerdrJobMessage } from "./message.ts";
 import {
   createJobTransport,
   type HerdrEnvironment,
@@ -253,8 +254,10 @@ interface ManagedJob {
   readonly cooldownMs: number;
   readonly cwd: string;
   exitCode: number | null;
+  exitPromise?: Promise<void>;
   finishedAt?: number;
   readonly id: string;
+  initialExitTail?: string;
   readonly label: string;
   lastSnapshotLines: string[];
   lastWakeAt: number;
@@ -270,6 +273,7 @@ interface ManagedJob {
   reconnectAttempt: number;
   reconnectTimer?: ReturnType<typeof setTimeout>;
   readonly startedAt: number;
+  starting: boolean;
   status: HerdrJobStatus;
   stopRequested: boolean;
   subscription?: HerdrSubscriptionHandle;
@@ -542,18 +546,24 @@ export function registerHerdrJobs(
     eventType: string,
     headline: string,
     extra: Record<string, unknown>,
-    tail?: string
+    tail?: string,
+    renderMeta?: Record<string, unknown>
   ) => {
     const payload = {
       event: eventType,
       ...jobSummary(job, now()),
       ...extra,
     };
+    const trimmedTail = tail && tail.trim().length > 0 ? tail : undefined;
     pi.sendMessage(
       {
-        content: formatWakeMessage(headline, payload, tail),
+        content: formatWakeMessage(headline, payload, trimmedTail),
         customType: "herdr-job",
-        details: payload,
+        details: {
+          ...payload,
+          ...renderMeta,
+          ...(trimmedTail ? { tail: trimmedTail } : {}),
+        },
         display: true,
       },
       { deliverAs: "followUp", triggerTurn: true }
@@ -602,7 +612,8 @@ export function registerHerdrJobs(
         matched_lines: matchedLines.slice(-10),
         monitor_paused: !job.monitorActive,
       },
-      tail
+      tail,
+      job.matcher ? { matcher: job.matcher.description } : undefined
     );
   };
 
@@ -673,29 +684,40 @@ export function registerHerdrJobs(
     }
   };
 
-  const handleJobExit = async (
+  const handleJobExit = (
     job: ManagedJob,
     code: number | null
   ): Promise<void> => {
-    if (job.status !== "running") return;
-    teardownJobWatchers(job);
-
-    const tail = job.paneClosed ? "" : await readTailSafe(job.paneId);
-    if (job.closeOnExit && !job.paneClosed) {
-      await transport.closePane(job.paneId);
-      job.paneClosed = true;
-    }
-
+    if (job.status !== "running") return job.exitPromise ?? Promise.resolve();
+    const exitedDuringStart = job.starting;
     job.exitCode = code;
     job.finishedAt = now();
     job.status = job.stopRequested ? "stopped" : "exited";
+    teardownJobWatchers(job);
     syncWidget();
 
-    if (job.wakeOnExit && !job.stopRequested) {
-      const codeLabel = code === null ? "unknown" : String(code);
-      const headline = `Herdr job ${job.id} (${job.label}) exited with status ${codeLabel}.`;
-      emitWake(job, "exited", headline, {}, tail);
-    }
+    const finish = (async () => {
+      const tail = job.paneClosed ? "" : await readTailSafe(job.paneId);
+      if (job.closeOnExit && !job.paneClosed) {
+        await transport.closePane(job.paneId);
+        job.paneClosed = true;
+        syncWidget();
+      }
+
+      if (exitedDuringStart) {
+        job.initialExitTail = tail;
+        return;
+      }
+
+      if (job.wakeOnExit && !job.stopRequested) {
+        const codeLabel = code === null ? "unknown" : String(code);
+        const headline = `Herdr job ${job.id} (${job.label}) exited with status ${codeLabel}.`;
+        emitWake(job, "exited", headline, {}, tail);
+      }
+    })();
+
+    job.exitPromise = finish;
+    return finish;
   };
 
   const handlePaneClosed = (job: ManagedJob) => {
@@ -952,6 +974,7 @@ export function registerHerdrJobs(
         pendingMatchedLines: [],
         reconnectAttempt: 0,
         startedAt: now(),
+        starting: true,
         status: "running",
         stopRequested: false,
         tabId: pane.tab_id,
@@ -1011,12 +1034,23 @@ export function registerHerdrJobs(
           void readTailSafe(job.paneId).then((tail) => {
             if (job.status !== "running") return;
             const headline = `Herdr job ${job.id} (${job.label}) reached timeout (${params.timeoutSeconds}s) while still running.`;
-            emitWake(job, "timeout", headline, { timed_out: true }, tail);
+            emitWake(
+              job,
+              "timeout",
+              headline,
+              { timed_out: true },
+              tail,
+              { timeout_seconds: params.timeoutSeconds }
+            );
           });
         }, params.timeoutSeconds * 1_000);
         job.timeoutTimer.unref?.();
       }
 
+      if (job.exitPromise) {
+        await job.exitPromise;
+      }
+      job.starting = false;
       syncWidget();
       return job;
     } catch (error) {
@@ -1032,6 +1066,8 @@ export function registerHerdrJobs(
       throw error;
     }
   };
+
+  pi.registerMessageRenderer("herdr-job", renderHerdrJobMessage);
 
   pi.registerTool({
     description:
@@ -1187,8 +1223,8 @@ export function registerHerdrJobs(
 
       if (params.action === "close") {
         const job = resolveJob(params.id);
+        job.stopRequested = true;
         if (job.status === "running") {
-          job.stopRequested = true;
           teardownJobWatchers(job);
           await stopJobProcess(job);
           job.status = "stopped";
@@ -1220,6 +1256,21 @@ export function registerHerdrJobs(
       }
 
       const job = await startJob(params, ctx);
+      if (job.status !== "running") {
+        const codeLabel =
+          job.exitCode === null ? "unknown" : String(job.exitCode);
+        const headline = `Herdr job ${job.id} (${job.label}) in pane ${job.paneId} exited immediately with status ${codeLabel}.`;
+        const tail = job.initialExitTail?.trim();
+        return {
+          content: [
+            {
+              text: tail ? `${headline}\n\n${tail}` : headline,
+              type: "text",
+            },
+          ],
+          details: jobSummary(job, now()),
+        };
+      }
       const watchNote = job.matcher
         ? ` Monitoring output for ${job.matcher.description} (${job.matchMode}, max ${job.maxWakes}).`
         : "";
@@ -1360,6 +1411,15 @@ export function registerHerdrJobs(
             return;
           }
           const job = await startJob({ action: "start", command: rest }, ctx);
+          if (job.status !== "running") {
+            const codeLabel =
+              job.exitCode === null ? "unknown" : String(job.exitCode);
+            ctx.ui.notify(
+              `Herdr job ${job.id} (${job.label}) exited immediately with status ${codeLabel}.`,
+              job.exitCode === 0 ? "info" : "error"
+            );
+            return;
+          }
           ctx.ui.notify(
             `Started Herdr job ${job.id} (${job.label}) in pane ${job.paneId}.`,
             "info"
@@ -1387,8 +1447,8 @@ export function registerHerdrJobs(
         }
         if (sub === "close") {
           const job = resolveJob(rest);
+          job.stopRequested = true;
           if (job.status === "running") {
-            job.stopRequested = true;
             teardownJobWatchers(job);
             await stopJobProcess(job);
           } else {

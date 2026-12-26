@@ -8,6 +8,8 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import type {
   ExtensionAPI,
   ExtensionContext,
+  MessageRenderer,
+  MessageRenderOptions,
   Theme,
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -235,6 +237,7 @@ function createHarness(
     }
   >();
   let tool: ToolDefinition | undefined;
+  const messageRenderers = new Map<string, MessageRenderer>();
   const messages: SentMessage[] = [];
   const notifications: Array<{ level: string; message: string }> = [];
   const widgets = new Map<string, unknown>();
@@ -256,6 +259,9 @@ function createHarness(
     },
     registerCommand(name: string, def: any) {
       commands.set(name, def);
+    },
+    registerMessageRenderer(customType: string, renderer: MessageRenderer) {
+      messageRenderers.set(customType, renderer);
     },
     registerTool(def: ToolDefinition) {
       tool = def;
@@ -304,10 +310,20 @@ function createHarness(
     );
   };
 
-  return { commands, ctx, hooks, messages, notifications, runTool, widgets };
+  return {
+    commands,
+    ctx,
+    hooks,
+    messageRenderers,
+    messages,
+    notifications,
+    runTool,
+    widgets,
+  };
 }
 
 const plainTheme = {
+  bg: (_color: string, value: string) => value,
   bold: (value: string) => value,
   fg: (_color: string, value: string) => value,
 } as unknown as Theme;
@@ -1143,5 +1159,216 @@ describe("pi-herdr-jobs", () => {
       "herdr.tab": "tb1",
       "pi.herdr_job": "tests",
     });
+  });
+
+  test("registers a compact herdr-job message renderer with collapsed previews and expanded output", async () => {
+    const transport = new FakeTransport();
+    const channel = new FakeChannel();
+    const { messageRenderers, messages, runTool } = createHarness(transport, [
+      channel,
+    ]);
+    const renderer = messageRenderers.get("herdr-job");
+    expect(renderer).toBeDefined();
+
+    const started = (
+      await runTool({
+        action: "start",
+        command: "mise exec dev",
+        label: "paint-dev-fonts",
+        match: "5199",
+        matchMode: "once",
+      })
+    ).details as Record<string, unknown>;
+    const paneId = started.pane_id as string;
+
+    transport.emit({
+      data: {
+        matched_line: "Local: http://localhost:5199/",
+        pane_id: paneId,
+        read: {
+          revision: 2,
+          text: "starting...\nLocal: http://localhost:5199/\n",
+        },
+      },
+      event: "pane.output_matched",
+    });
+    await waitFor(() => expect(messages).toHaveLength(1));
+
+    transport.paneText.set(paneId, "line 1\n/bin/sh: mise: command not found\n");
+    channel.emitExit(127);
+    await waitFor(() => expect(messages).toHaveLength(2));
+
+    const renderOpts = (expanded: boolean): MessageRenderOptions => ({
+      expanded,
+      keyHint: (_action, desc) => desc,
+      keyText: () => "ctrl+o",
+      outputPad: 0,
+    });
+    const toCustomMessage = (
+      sent: SentMessage
+    ): Parameters<MessageRenderer>[0] => ({
+      content: sent.message.content,
+      customType: sent.message.customType,
+      details: sent.message.details,
+      display: sent.message.display,
+      role: "custom",
+      timestamp: Date.now(),
+    });
+
+    const matchCollapsed = renderer!(
+      toCustomMessage(messages[0]!),
+      renderOpts(false),
+      plainTheme
+    )!
+      .render(120)
+      .join("\n");
+    expect(matchCollapsed).toContain("paint-dev-fonts");
+    expect(matchCollapsed).toContain('matched match="5199" (1/1)');
+    expect(matchCollapsed).toContain("Local: http://localhost:5199/");
+    expect(matchCollapsed).not.toContain('"event":');
+    expect(matchCollapsed).not.toContain("workspace_id");
+
+    const exitCollapsed = renderer!(
+      toCustomMessage(messages[1]!),
+      renderOpts(false),
+      plainTheme
+    )!
+      .render(120)
+      .join("\n");
+    expect(exitCollapsed).toContain("paint-dev-fonts");
+    expect(exitCollapsed).toContain("exit 127");
+    expect(exitCollapsed).toContain("/bin/sh: mise: command not found");
+    expect(exitCollapsed).not.toContain('"event":');
+
+    const exitExpanded = renderer!(
+      toCustomMessage(messages[1]!),
+      renderOpts(true),
+      plainTheme
+    )!
+      .render(120)
+      .join("\n");
+    expect(exitExpanded).toContain("/workspace/project");
+    expect(exitExpanded).toContain("line 1");
+    expect(exitExpanded).toContain("/bin/sh: mise: command not found");
+  });
+
+  test("deduplicates concurrent exit events and reports immediate herdr-core exit inline without queuing a stale wake", async () => {
+    // 1. Concurrent exit events while readPane is still in flight emit only one wake.
+    const slowTransport = new FakeTransport();
+    let releaseRead: (() => void) | undefined;
+    slowTransport.readPane = async (paneId) => {
+      await new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+      return {
+        pane_id: paneId,
+        revision: 1,
+        text: "boom\n",
+        truncated: false,
+      };
+    };
+    const channel = new FakeChannel();
+    const { messages, runTool } = createHarness(slowTransport, [channel]);
+    await runTool({ action: "start", command: "false", label: "dup-check" });
+
+    channel.emitExit(1);
+    channel.emitExit(1);
+    await waitFor(() => expect(releaseRead).toBeDefined());
+    releaseRead!();
+
+    await waitFor(() => expect(messages).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(messages).toHaveLength(1);
+
+    // 2. A herdr-core command that already exited by the time events.subscribe responds
+    // reports the exit immediately in the start result instead of queuing a stale follow-up.
+    const dir = mkdtempSync(join(tmpdir(), "pi-herdr-jobs-fast-exit-"));
+    cleanupPaths.push(dir);
+    const socketPath = join(dir, "hc.sock");
+
+    const server = net.createServer((socket) => {
+      let buffer = "";
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf-8");
+        let idx = buffer.indexOf("\n");
+        while (idx !== -1) {
+          const line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          idx = buffer.indexOf("\n");
+          const req = JSON.parse(line) as { id: string; method: string };
+          if (req.method === "terminal.run") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: { address: "t77", cwd: "/tmp", labels: {}, state: "live" },
+              })}\n`
+            );
+          } else if (req.method === "events.subscribe") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  channel: null,
+                  seq: 1,
+                  terminals: [{ address: "t77", exit_code: 127, state: "finished" }],
+                },
+              })}\n`
+            );
+          } else if (req.method === "terminal.read") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  complete: true,
+                  how: "screen",
+                  text: "/bin/sh: mise: command not found\n",
+                },
+              })}\n`
+            );
+          } else if (req.method === "terminal.get") {
+            socket.write(
+              `${JSON.stringify({
+                id: req.id,
+                jsonrpc: "2.0",
+                result: {
+                  address: "t77",
+                  cwd: "/tmp",
+                  exit_code: 127,
+                  labels: {},
+                  state: "finished",
+                },
+              })}\n`
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    activeCleanups.push(() => server.close());
+
+    const coreTransport = createJobTransport(
+      { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socketPath },
+      { runHerdrApp: async () => null }
+    );
+    const fastHarness = createHarness(coreTransport, []);
+    const result = await fastHarness.runTool({
+      action: "start",
+      command: "mise exec dev",
+      label: "paint-dev-fonts",
+    });
+
+    expect((result.content[0] as { text: string }).text).toContain(
+      "exited immediately with status 127"
+    );
+    expect((result.content[0] as { text: string }).text).toContain(
+      "/bin/sh: mise: command not found"
+    );
+    expect(result.details).toMatchObject({ exit_code: 127, status: "exited" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(fastHarness.messages).toHaveLength(0);
   });
 });
