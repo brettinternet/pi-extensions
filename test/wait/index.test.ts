@@ -190,6 +190,10 @@ describe("wait parser and formatting", () => {
       prefix: "5",
       items: [{ value: "5m ", label: "5m <prompt>", description: "Send a message after 5m" }],
     });
+    expect(await autocomplete.getSuggestions(["/wait 1d"], 0, 8, options)).toEqual({
+      prefix: "1d",
+      items: [{ value: "1d ", label: "1d <prompt>", description: "Send a message after 1d" }],
+    });
   });
 });
 
