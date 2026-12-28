@@ -7,8 +7,13 @@ import type {
   LiveMedia,
   LiveMediaCallbacks,
 } from "../../extensions/live-codex/media.ts";
+import type {
+  PcmLiveMedia,
+  PcmLiveMediaCallbacks,
+} from "../../extensions/live-codex/pcm-media.ts";
 import {
   connectVoiceRelay,
+  connectVoiceRelayPcm,
   requestVoiceRelayHandoff,
   startVoiceRelay,
   voiceRelayOwner,
@@ -182,4 +187,69 @@ test("reports a dropped relay and falls back when none listens", async () => {
   assert.equal(await connectVoiceRelay(callbacks, "session", path), undefined);
   assert.equal(await voiceRelayOwner(path), undefined);
   assert.deepEqual(await requestVoiceRelayHandoff("session", path), { accepted: true });
+});
+
+test("relays PCM audio mode for WebSocket voice providers", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "pi-live-relay-pcm-")), "relay.sock");
+  const calls: string[] = [];
+  let serverCallbacks: PcmLiveMediaCallbacks | undefined;
+  let capturedRates: { inputSampleRate: number; outputSampleRate: number } | undefined;
+  let closed = false;
+
+  const relay = await startVoiceRelay({
+    path,
+    createPcmMedia: (callbacks, rates): PcmLiveMedia => {
+      serverCallbacks = callbacks;
+      capturedRates = rates;
+      return {
+        startCapture: async () => {
+          calls.push("capture");
+        },
+        playAudio: (data) => {
+          calls.push(`play:${data}`);
+        },
+        clearPlayback: () => {
+          calls.push("clear");
+        },
+        setMuted: (muted) => {
+          calls.push(`muted:${muted}`);
+        },
+        close: async () => {
+          closed = true;
+        },
+      };
+    },
+  });
+
+  const received: string[] = [];
+  const client = await connectVoiceRelayPcm(
+    {
+      onAudioInput: (data) => received.push(`audio:${data}`),
+      onInputLevel: (level) => received.push(`input:${level}`),
+      onOutputLevel: (level) => received.push(`output:${level}`),
+      onMicrophoneRestarted: () => received.push("restarted"),
+      onFailure: (error) => received.push(`failure:${error.message}`),
+    },
+    "pcm-session",
+    { inputSampleRate: 16_000, outputSampleRate: 24_000 },
+    path,
+  );
+  assert.ok(client);
+  assert.deepEqual(capturedRates, { inputSampleRate: 16_000, outputSampleRate: 24_000 });
+
+  await client.startCapture();
+  client.playAudio("AQID");
+  client.clearPlayback();
+  client.setMuted(true);
+  serverCallbacks!.onAudioInput("BBBB");
+  serverCallbacks!.onOutputLevel(0.4);
+  await settle();
+
+  assert.deepEqual(calls, ["capture", "play:AQID", "clear", "muted:true"]);
+  assert.deepEqual(received, ["audio:BBBB", "output:0.4"]);
+
+  await client.close();
+  await settle();
+  assert.equal(closed, true);
+  await relay.close();
 });

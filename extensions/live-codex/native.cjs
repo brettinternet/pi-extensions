@@ -5,5 +5,6 @@ const bindings = require(
 );
 
 exports.AudioCapture = bindings.AudioCapture;
+exports.AudioPlayback = bindings.AudioPlayback;
 exports.LiveWebRtcPeer = bindings.LiveWebRtcPeer;
 exports.deviceCheckGenerateToken = bindings.deviceCheckGenerateToken;

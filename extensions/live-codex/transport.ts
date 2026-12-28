@@ -4,7 +4,10 @@ import type { LiveMedia, LiveMediaCallbacks } from "./media.ts";
 import { openLiveMedia } from "./relay.ts";
 import type { VoiceLockHandoffResponse } from "./voice-lock.ts";
 import {
+  buildDelegationContextAppend,
   buildLiveSessionPayload,
+  buildSessionContextAppend,
+  chunkLiveContext,
   type LiveClientMessage,
   type LiveServerEvent,
   parseLiveServerEvent,
@@ -397,6 +400,28 @@ export class CodexLiveTransport {
       const sideband = this.#sideband;
       if (!sideband || sideband.readyState !== WebSocket.OPEN) {
         throw new Error("Codex live sideband is not connected");
+      }
+      if (message.type === "session.context.append") {
+        const text = message.content.map(({ text }) => text).join("\n");
+        for (const chunk of chunkLiveContext(text)) {
+          sideband.send(JSON.stringify(
+            buildSessionContextAppend(chunk, message.channel),
+          ));
+        }
+        return;
+      }
+      if (message.type === "delegation.context.append") {
+        const text = message.content.map(({ text }) => text).join("\n");
+        for (const chunk of chunkLiveContext(text)) {
+          sideband.send(JSON.stringify(
+            buildDelegationContextAppend(
+              message.delegation_item_id,
+              chunk,
+              message.channel,
+            ),
+          ));
+        }
+        return;
       }
       sideband.send(JSON.stringify(message));
     });

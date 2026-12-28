@@ -7,6 +7,11 @@ import {
   type LiveMediaCallbacks,
   LocalLiveMedia,
 } from "./media.ts";
+import {
+  LocalPcmLiveMedia,
+  type PcmLiveMedia,
+  type PcmLiveMediaCallbacks,
+} from "./pcm-media.ts";
 import { isObject } from "./type-guards.ts";
 import type { VoiceLockHandoffResponse } from "./voice-lock.ts";
 
@@ -177,7 +182,20 @@ export interface VoiceRelay {
 export interface VoiceRelayOptions {
   path?: string;
   createMedia?: (callbacks: LiveMediaCallbacks) => LiveMedia;
+  createPcmMedia?: (
+    callbacks: PcmLiveMediaCallbacks,
+    rates: { inputSampleRate: number; outputSampleRate: number },
+  ) => PcmLiveMedia;
   onConnectionChange?: () => void;
+}
+
+function boundedSampleRate(value: unknown, fallback: number): number {
+  return typeof value === "number" &&
+      Number.isInteger(value) &&
+      value >= 8_000 &&
+      value <= 48_000
+    ? value
+    : fallback;
 }
 
 /** Serve this machine's microphone and speaker to one Pi session at a time. */
@@ -187,6 +205,8 @@ export async function startVoiceRelay(
   const path = options.path ?? RELAY_SOCKET_PATH;
   const createMedia = options.createMedia ??
     ((callbacks) => new LocalLiveMedia(callbacks));
+  const createPcmMedia = options.createPcmMedia ??
+    ((callbacks, rates) => new LocalPcmLiveMedia(callbacks, rates));
   mkdirSync(dirname(path), { recursive: true });
   const existing = await openSocket(path);
   if (existing) {
@@ -238,12 +258,16 @@ export async function startVoiceRelay(
     const connection = new RelayConnection(socket);
     connections.add(connection);
     let media: LiveMedia | undefined;
+    let pcmMedia: PcmLiveMedia | undefined;
     const release = async (): Promise<void> => {
       if (owner?.connection === connection) setOwner(undefined);
       const released = media;
+      const releasedPcm = pcmMedia;
       media = undefined;
+      pcmMedia = undefined;
       connection.destroy();
       await released?.close().catch(() => {});
+      await releasedPcm?.close().catch(() => {});
     };
     connection.onDisconnect = () => {
       connections.delete(connection);
@@ -265,20 +289,38 @@ export async function startVoiceRelay(
               `Voice relay protocol mismatch (relay ${PROTOCOL_VERSION}, client ${String(args.version)}). Update pi-live-codex on both machines.`,
             );
           }
-          if (media) return { version: PROTOCOL_VERSION };
+          if (media || pcmMedia) return { version: PROTOCOL_VERSION };
           if (owner) {
             throw new Error(
               "The voice relay is in use by another Pi session. Pause voice there first.",
             );
           }
-          media = createMedia({
-            onPeerEvent: (payload) => connection.notify("event", { payload }),
-            onInputLevel: (level) => connection.notify("input-level", { level }),
-            onOutputLevel: (level) => connection.notify("output-level", { level }),
-            onMicrophoneRestarted: () => connection.notify("microphone-restarted"),
-            onFailure: (error) =>
-              connection.notify("failure", { message: error.message }),
-          });
+          const mode = args.mode === "pcm" ? "pcm" : "webrtc";
+          if (mode === "pcm") {
+            pcmMedia = createPcmMedia(
+              {
+                onAudioInput: (data) => connection.notify("audio-in", { data }),
+                onInputLevel: (level) => connection.notify("input-level", { level }),
+                onOutputLevel: (level) => connection.notify("output-level", { level }),
+                onMicrophoneRestarted: () => connection.notify("microphone-restarted"),
+                onFailure: (error) =>
+                  connection.notify("failure", { message: error.message }),
+              },
+              {
+                inputSampleRate: boundedSampleRate(args.inputSampleRate, 24_000),
+                outputSampleRate: boundedSampleRate(args.outputSampleRate, 24_000),
+              },
+            );
+          } else {
+            media = createMedia({
+              onPeerEvent: (payload) => connection.notify("event", { payload }),
+              onInputLevel: (level) => connection.notify("input-level", { level }),
+              onOutputLevel: (level) => connection.notify("output-level", { level }),
+              onMicrophoneRestarted: () => connection.notify("microphone-restarted"),
+              onFailure: (error) =>
+                connection.notify("failure", { message: error.message }),
+            });
+          }
           setOwner({
             connection,
             sessionId: boundedString(args.sessionId) ?? "unknown",
@@ -287,6 +329,22 @@ export async function startVoiceRelay(
           });
           return { version: PROTOCOL_VERSION };
         }
+      }
+      if (pcmMedia) {
+        switch (message.method) {
+          case "capture":
+            return pcmMedia.startCapture();
+          case "play":
+            if (typeof args.data === "string") pcmMedia.playAudio(args.data);
+            return;
+          case "clear-playback":
+            pcmMedia.clearPlayback();
+            return;
+          case "mute":
+            pcmMedia.setMuted(args.muted === true);
+            return;
+        }
+        throw new Error(`Unknown voice relay method: ${String(message.method)}`);
       }
       if (!media) throw new Error("The voice relay session has not started.");
       switch (message.method) {
@@ -558,6 +616,154 @@ export async function openLiveMedia(
   const relayed = await connectVoiceRelay(callbacks, sessionId);
   if (relayed) return relayed;
   return new LocalLiveMedia(callbacks, {
+    captureErrorHint: process.env.SSH_CONNECTION
+      ? `Pi is running over SSH. To use your local microphone, run /live-relay locally and forward ${RELAY_SOCKET_DISPLAY_PATH} to this machine.`
+      : undefined,
+  });
+}
+
+class RelayPcmLiveMedia implements PcmLiveMedia {
+  readonly #connection: RelayConnection;
+  readonly #callbacks: PcmLiveMediaCallbacks;
+  #ready = false;
+  #closed = false;
+  #handoff: Promise<unknown> | undefined;
+
+  constructor(connection: RelayConnection, callbacks: PcmLiveMediaCallbacks) {
+    this.#connection = connection;
+    this.#callbacks = callbacks;
+    connection.onMessage = (message) => this.#receive(message);
+    connection.onDisconnect = () => {
+      const expected = this.#closed;
+      this.#closed = true;
+      if (!expected && this.#ready) {
+        this.#callbacks.onFailure(new RelayDisconnectedError());
+      }
+    };
+  }
+
+  async hello(
+    sessionId: string,
+    rates: { inputSampleRate: number; outputSampleRate: number },
+  ): Promise<void> {
+    const result = await this.#connection.call(
+      "hello",
+      {
+        version: PROTOCOL_VERSION,
+        mode: "pcm",
+        sessionId,
+        host: hostname(),
+        inputSampleRate: rates.inputSampleRate,
+        outputSampleRate: rates.outputSampleRate,
+      },
+      PROBE_TIMEOUT_MS,
+    );
+    if (!isObject(result) || result.version !== PROTOCOL_VERSION) {
+      throw new Error("The voice relay returned an invalid handshake.");
+    }
+    this.#ready = true;
+  }
+
+  async startCapture(): Promise<void> {
+    await this.#connection.call("capture");
+  }
+
+  playAudio(pcm16Base64: string): void {
+    if (!this.#closed) this.#connection.notify("play", { data: pcm16Base64 });
+  }
+
+  clearPlayback(): void {
+    if (!this.#closed) this.#connection.notify("clear-playback");
+  }
+
+  setMuted(muted: boolean): void {
+    this.#connection.notify("mute", { muted });
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    const handoff = this.#handoff;
+    if (!handoff) {
+      this.#connection.close();
+      return;
+    }
+    void handoff.then(() => {
+      setImmediate(() => this.#connection.close());
+    });
+  }
+
+  #receive(message: Message): unknown {
+    if (this.#closed) return;
+    const args = params(message);
+    switch (message.method) {
+      case "handoff": {
+        let settle!: () => void;
+        const settled = new Promise<void>((resolve) => {
+          settle = resolve;
+        });
+        this.#handoff = settled;
+        const response = Promise.resolve().then(() =>
+          this.#callbacks.onHandoffRequest?.() ?? { accepted: true }
+        );
+        void response.finally(() => {
+          settle();
+          if (this.#handoff === settled) this.#handoff = undefined;
+        }).catch(() => {});
+        return response;
+      }
+      case "audio-in":
+        if (typeof args.data === "string") this.#callbacks.onAudioInput(args.data);
+        return;
+      case "input-level":
+        if (typeof args.level === "number") this.#callbacks.onInputLevel(args.level);
+        return;
+      case "output-level":
+        if (typeof args.level === "number") this.#callbacks.onOutputLevel(args.level);
+        return;
+      case "microphone-restarted":
+        this.#callbacks.onMicrophoneRestarted();
+        return;
+      case "failure":
+        this.#callbacks.onFailure(new Error(
+          boundedString(args.message) ?? "Voice relay media failed.",
+        ));
+        return;
+    }
+  }
+}
+
+export async function connectVoiceRelayPcm(
+  callbacks: PcmLiveMediaCallbacks,
+  sessionId: string,
+  rates: { inputSampleRate: number; outputSampleRate: number },
+  path = RELAY_SOCKET_PATH,
+): Promise<PcmLiveMedia | undefined> {
+  const socket = await openSocket(path);
+  if (!socket) return undefined;
+  const media = new RelayPcmLiveMedia(new RelayConnection(socket), callbacks);
+  try {
+    await media.hello(sessionId, rates);
+  } catch (error) {
+    await media.close();
+    throw error instanceof RelayDisconnectedError
+      ? new Error(
+        `${path} accepted the connection but no voice relay answered. Run /live-relay on the machine with your microphone, or stop the stale forward.`,
+      )
+      : error;
+  }
+  return media;
+}
+
+/** Prefer a reachable voice relay for PCM audio; otherwise use local audio. */
+export async function openPcmLiveMedia(
+  callbacks: PcmLiveMediaCallbacks,
+  sessionId: string,
+  rates: { inputSampleRate: number; outputSampleRate: number },
+): Promise<PcmLiveMedia> {
+  const relayed = await connectVoiceRelayPcm(callbacks, sessionId, rates);
+  if (relayed) return relayed;
+  return new LocalPcmLiveMedia(callbacks, {
+    ...rates,
     captureErrorHint: process.env.SSH_CONNECTION
       ? `Pi is running over SSH. To use your local microphone, run /live-relay locally and forward ${RELAY_SOCKET_DISPLAY_PATH} to this machine.`
       : undefined,

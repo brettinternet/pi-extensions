@@ -41,6 +41,7 @@ export interface LiveVisualizerOptions {
   onDrop(data: string): void;
   onTypedNote?(text: string): void;
   transcriptLimit?: number;
+  targetLabel?: string;
 }
 
 export class LiveVisualizer extends CustomEditor {
@@ -324,15 +325,22 @@ export class LiveVisualizer extends CustomEditor {
     ].filter(Boolean).join(" · ");
     const workLabel = work ? ` · ${work}` : "";
     const pendingUpdatesLabel = this.#pendingUpdates ? " · updates waiting" : "";
+    const targetLabel = this.#options.targetLabel ? ` · ${this.#options.targetLabel}` : "";
     const spaceAction = this.#phase === "paused" ? "resume" : "mute";
-    const fullLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
+    const fullLabel = ` ${icon} ${this.#phase}${targetLabel}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
+    const mediumLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
+    const shortWithTarget = ` ${icon} ${this.#phase}${targetLabel}${pendingUpdatesLabel}${workLabel} `;
     const shortLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} `;
     const label =
       innerWidth >= visibleWidth(fullLabel) + 1
         ? fullLabel
-        : innerWidth >= visibleWidth(shortLabel) + 1
-          ? shortLabel
-          : "";
+        : innerWidth >= visibleWidth(mediumLabel) + 1
+          ? mediumLabel
+          : innerWidth >= visibleWidth(shortWithTarget) + 1
+            ? shortWithTarget
+            : innerWidth >= visibleWidth(shortLabel) + 1
+              ? shortLabel
+              : "";
     if (!label) {
       return this.#colors.fg(
         "border",

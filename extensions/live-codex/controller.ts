@@ -39,12 +39,16 @@ import {
   buildDelegationContextAppend,
   buildSessionClose,
   buildSessionContextAppend,
-  chunkLiveContext,
   type LiveClientMessage,
   type LiveServerEvent,
 } from "./protocol.ts";
 import {
-  CodexLiveTransport,
+  createTransportForTarget,
+  DEFAULT_CODEX_MODEL,
+  findModelProfile,
+  type LiveTarget,
+} from "./providers.ts";
+import {
   type LiveTransportOptions,
 } from "./transport.ts";
 import type { LivePhase } from "./visualizer.ts";
@@ -109,6 +113,7 @@ export interface LiveSessionOptions {
   context: ExtensionContext;
   callbacks: LiveSessionCallbacks;
   voice?: string;
+  target?: LiveTarget;
   createTransport?: (options: LiveTransportOptions) => LiveTransport;
   now?: () => number;
 }
@@ -214,7 +219,8 @@ export class LiveSession {
   readonly #context: ExtensionContext;
   readonly #callbacks: LiveSessionCallbacks;
   readonly #voice: string;
-  readonly #createTransport: (options: LiveTransportOptions) => LiveTransport;
+  readonly #target: LiveTarget | undefined;
+  readonly #createTransport: ((options: LiveTransportOptions) => LiveTransport) | undefined;
   readonly #now: () => number;
   #transport: LiveTransport | undefined;
   #transportConnected = false;
@@ -262,9 +268,9 @@ export class LiveSession {
     this.#pi = options.pi;
     this.#context = options.context;
     this.#callbacks = options.callbacks;
-    this.#voice = options.voice?.trim() || "sol";
-    this.#createTransport = options.createTransport ??
-      ((transportOptions) => new CodexLiveTransport(transportOptions));
+    this.#target = options.target;
+    this.#voice = options.target?.voice ?? (options.voice?.trim() || "sol");
+    this.#createTransport = options.createTransport;
     this.#now = options.now ?? Date.now;
     this.#outputActivity = new OutputActivityLatch((active) => {
       this.#outputActive = active;
@@ -336,42 +342,58 @@ export class LiveSession {
     // Resume history goes in the instructions: appended context makes the
     // model speak, often replaying earlier assistant lines.
     const resumedUpdates = this.#resuming ? this.#pausedContext.splice(0) : [];
-    const transport = this.#createTransport({
-      sessionId: this.#context.sessionManager.getSessionId(),
-      instructions: this.#resuming
-        ? this.#resumeInstructions(resumedUpdates)
-        : LIVE_INSTRUCTIONS,
-      voice: this.#voice,
-      getAccess: async () => {
-        const auth = await this.#context.modelRegistry.getProviderAuth(
-          "openai-codex",
-        );
-        const accessToken = auth?.auth.apiKey;
-        if (!accessToken) {
-          throw new Error(
-            "No OpenAI Codex OAuth credential. Run /login openai-codex first.",
-          );
+    const sessionId = this.#context.sessionManager.getSessionId();
+    const instructions = this.#resuming
+      ? this.#resumeInstructions(resumedUpdates)
+      : LIVE_INSTRUCTIONS;
+    const callbacks = {
+      onEvent: (event: LiveServerEvent) => this.#handleLiveEvent(event),
+      onInputLevel: (level: number) => {
+        if (this.#transportConnected && !this.#muted) {
+          this.#callbacks.onInputLevel(level);
         }
-        return { accessToken };
       },
-      callbacks: {
-        onEvent: (event) => this.#handleLiveEvent(event),
-        onInputLevel: (level) => {
-          if (this.#transportConnected && !this.#muted) {
-            this.#callbacks.onInputLevel(level);
+      onOutputLevel: (level: number) => {
+        this.#outputActivity.update(level > OUTPUT_ACTIVE_LEVEL);
+      },
+      onMicrophoneRestarted: () => {
+        this.#persistActivity("microphone-restarted", undefined, undefined, {
+          reason: "capture-stalled",
+        });
+      },
+      onHandoffRequest: () => this.#callbacks.onHandoffRequest(),
+    };
+    const transport = this.#createTransport
+      ? this.#createTransport({
+        sessionId,
+        instructions,
+        voice: this.#voice,
+        getAccess: async () => {
+          const auth = await this.#context.modelRegistry.getProviderAuth(
+            "openai-codex",
+          );
+          const accessToken = auth?.auth.apiKey;
+          if (!accessToken) {
+            throw new Error(
+              "No OpenAI Codex OAuth credential. Run /login openai-codex first.",
+            );
           }
+          return { accessToken };
         },
-        onOutputLevel: (level) => {
-          this.#outputActivity.update(level > OUTPUT_ACTIVE_LEVEL);
+        callbacks,
+      })
+      : createTransportForTarget({
+        target: this.#target ?? {
+          provider: "openai-codex",
+          model: DEFAULT_CODEX_MODEL,
+          voice: this.#voice,
+          profile: findModelProfile("openai-codex", DEFAULT_CODEX_MODEL),
         },
-        onMicrophoneRestarted: () => {
-          this.#persistActivity("microphone-restarted", undefined, undefined, {
-            reason: "capture-stalled",
-          });
-        },
-        onHandoffRequest: () => this.#callbacks.onHandoffRequest(),
-      },
-    });
+        context: this.#context,
+        sessionId,
+        instructions,
+        callbacks,
+      });
     this.#transport = transport;
     try {
       await transport.connect();
@@ -431,9 +453,7 @@ export class LiveSession {
     if (late.length === 0) return;
     const text = `Updates while voice was paused:\n${late.join("\n\n")}`
       .slice(0, MAX_RESUME_CONTEXT_CHARS);
-    this.#pendingSends.unshift(...chunkLiveContext(text).map((chunk) =>
-      buildSessionContextAppend(chunk, "commentary")
-    ));
+    this.#pendingSends.unshift(buildSessionContextAppend(text, "commentary"));
   }
 
   async loadImages(
@@ -445,11 +465,10 @@ export class LiveSession {
       if (this.#stopped || loaded.length === 0) return;
       this.#attachments.push(...loaded);
       this.#callbacks.onAttachmentsChanged(this.#attachments.length);
-      for (const chunk of chunkLiveContext(
+      this.#queueSend(buildSessionContextAppend(
         `User-shared images (reference only; await spoken instructions):\n${loaded.map(({ name }) => name).join("\n")}\nThe images will accompany the next request. Their contents are not visible to voice.`,
-      )) {
-        this.#queueSend(buildSessionContextAppend(chunk, "commentary"));
-      }
+        "commentary",
+      ));
     });
     this.#attachmentLoadTail = task.catch(() => {});
     await task;
@@ -470,11 +489,10 @@ export class LiveSession {
       sequence: ++this.#nextTypedNoteSequence,
       text: note,
     });
-    for (const chunk of chunkLiveContext(
+    this.#queueSend(buildSessionContextAppend(
       `User-shared text (reference only; await spoken instructions):\n\n${note}`,
-    )) {
-      this.#queueSend(buildSessionContextAppend(chunk, "commentary"));
-    }
+      "commentary",
+    ));
     this.#callbacks.onUserTranscript(note, true, true);
   }
 
@@ -1028,11 +1046,9 @@ export class LiveSession {
       this.#rememberPausedContext(text);
       return;
     }
-    for (const chunk of chunkLiveContext(text)) {
-      this.#queueSend(
-        buildDelegationContextAppend(delegationId, chunk, channel),
-      );
-    }
+    this.#queueSend(
+      buildDelegationContextAppend(delegationId, text, channel),
+    );
   }
 
   #rememberTranscript(role: "user" | "assistant", text: string): void {

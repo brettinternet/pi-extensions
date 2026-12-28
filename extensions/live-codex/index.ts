@@ -24,6 +24,19 @@ import {
   loadDroppedImages,
 } from "./image-attachments.ts";
 import {
+  completeLiveArguments,
+  fetchOpenRouterRealtimeModels,
+  formatLiveTargetBadge,
+  hasProviderAuth,
+  LIVE_PROVIDER_ORDER,
+  type LiveTarget,
+  loadLivePreference,
+  parseLiveCommandArgs,
+  resolveLiveTarget,
+  resolveProviderApiKey,
+  saveLivePreference,
+} from "./providers.ts";
+import {
   RELAY_SOCKET_DISPLAY_PATH,
   requestVoiceRelayHandoff,
   startVoiceRelay,
@@ -44,31 +57,12 @@ import {
 } from "./visualizer.ts";
 
 export const LIVE_TRANSCRIPT_LIMIT_FLAG = "live-transcript-limit";
+export const LIVE_PROVIDER_FLAG = "live-provider";
+export const LIVE_MODEL_FLAG = "live-model";
+export const LIVE_VOICE_FLAG = "live-voice";
 
-const LIVE_VOICES = [
-  "sol",
-  "alloy",
-  "ash",
-  "ballad",
-  "cedar",
-  "coral",
-  "echo",
-  "marin",
-  "sage",
-  "shimmer",
-  "verse",
-] as const;
-
-function completeVoices(prefix: string): AutocompleteItem[] | null {
-  const query = prefix.trimStart().toLowerCase();
-  const matches = LIVE_VOICES
-    .filter((voice) => voice.includes(query))
-    .map((voice) => ({
-      value: voice,
-      label: voice,
-      description: voice === "sol" ? "Default voice" : "Realtime voice",
-    }));
-  return matches.length > 0 ? matches : null;
+function stringFlag(value: string | boolean | undefined): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
 const RELAY_ACTIONS = [
@@ -198,7 +192,7 @@ class LiveExtensionRuntime {
 
   async toggle(
     context: ExtensionContext,
-    voice: string,
+    overrides: { provider?: string; model?: string; voice?: string },
     transcriptLimit: string | boolean | undefined,
   ): Promise<void> {
     if (this.#session) {
@@ -213,6 +207,23 @@ class LiveExtensionRuntime {
     let parsedTranscriptLimit: number;
     try {
       parsedTranscriptLimit = parseTranscriptLimit(transcriptLimit);
+    } catch (cause) {
+      context.ui.notify(
+        cause instanceof Error ? cause.message : String(cause),
+        "error",
+      );
+      return;
+    }
+
+    let target: LiveTarget;
+    try {
+      target = resolveLiveTarget({
+        context,
+        provider: overrides.provider ?? stringFlag(this.#pi.getFlag(LIVE_PROVIDER_FLAG)),
+        model: overrides.model ?? stringFlag(this.#pi.getFlag(LIVE_MODEL_FLAG)),
+        voice: overrides.voice ?? stringFlag(this.#pi.getFlag(LIVE_VOICE_FLAG)),
+        savedPreference: loadLivePreference(),
+      });
     } catch (cause) {
       context.ui.notify(
         cause instanceof Error ? cause.message : String(cause),
@@ -298,7 +309,7 @@ class LiveExtensionRuntime {
       session = new LiveSession({
         pi: this.#pi,
         context,
-        voice,
+        target,
         callbacks: {
           onPhase: (phase) => this.#visualizer?.setPhase(phase),
           onInputLevel: (level) => this.#visualizer?.setInputLevel(level),
@@ -331,6 +342,7 @@ class LiveExtensionRuntime {
           context.ui.theme,
           {
             transcriptLimit: parsedTranscriptLimit,
+            targetLabel: formatLiveTargetBadge(target),
             onStop: () => void this.stop(),
             onToggleMute: () => activeSession.toggleMute(),
             onResume: () => void this.#resume(activeSession),
@@ -586,6 +598,53 @@ class LiveExtensionRuntime {
   }
 }
 
+async function showLiveModels(
+  context: ExtensionContext,
+  pi: ExtensionAPI,
+): Promise<void> {
+  const saved = loadLivePreference();
+  let activeLine: string;
+  try {
+    const resolved = resolveLiveTarget({
+      context,
+      provider: stringFlag(pi.getFlag(LIVE_PROVIDER_FLAG)),
+      model: stringFlag(pi.getFlag(LIVE_MODEL_FLAG)),
+      voice: stringFlag(pi.getFlag(LIVE_VOICE_FLAG)),
+      savedPreference: saved,
+    });
+    const voice = resolved.voice ? ` (${resolved.voice})` : "";
+    activeLine = `Active default: ${resolved.provider}:${resolved.model}${voice}`;
+  } catch {
+    activeLine = "Active default: none configured";
+  }
+
+  const providerLines = LIVE_PROVIDER_ORDER.map((provider) => {
+    const ready = hasProviderAuth(context.modelRegistry, provider);
+    return `  ${ready ? "●" : "○"} ${provider}`;
+  });
+
+  const sections = [activeLine, `Providers:\n${providerLines.join("\n")}`];
+
+  if (hasProviderAuth(context.modelRegistry, "openrouter")) {
+    try {
+      const apiKey = await resolveProviderApiKey(
+        context.modelRegistry,
+        "openrouter",
+      );
+      const discovered = await fetchOpenRouterRealtimeModels(apiKey);
+      if (discovered.length > 0) {
+        sections.push(
+          `OpenRouter realtime voice models (${discovered.length}):\n  ${discovered.map(({ id }) => id).join(", ")}`,
+        );
+      }
+    } catch {
+      // Keep output clean when offline or rate-limited.
+    }
+  }
+
+  context.ui.notify(sections.join("\n\n"), "info");
+}
+
 export default function piLiveCodex(pi: ExtensionAPI): void {
   const runtime = new LiveExtensionRuntime(pi);
 
@@ -595,13 +654,64 @@ export default function piLiveCodex(pi: ExtensionAPI): void {
     default: String(DEFAULT_TRANSCRIPT_LIMIT),
   });
 
+  pi.registerFlag(LIVE_PROVIDER_FLAG, {
+    type: "string",
+    description: "Live voice provider (openrouter, openai-codex, openai, google, xai)",
+  });
+
+  pi.registerFlag(LIVE_MODEL_FLAG, {
+    type: "string",
+    description: "Live voice model ID (e.g. openai/gpt-realtime-2.1, gemini-live-1)",
+  });
+
+  pi.registerFlag(LIVE_VOICE_FLAG, {
+    type: "string",
+    description: "Live voice name (e.g. marin, sol, Puck, eve)",
+  });
+
   pi.registerCommand("live", {
-    description: "[voice] — Start or stop gpt-live-1-codex voice mode (default: sol)",
-    getArgumentCompletions: completeVoices,
+    description: "[provider|model|voice|use|models] — Start or stop live voice mode",
+    getArgumentCompletions: completeLiveArguments,
     handler: async (args, context) => {
+      const parsed = parseLiveCommandArgs(args);
+      if (parsed.kind === "models") {
+        await showLiveModels(context, pi);
+        return;
+      }
+      if (parsed.kind === "use") {
+        try {
+          const target = resolveLiveTarget({
+            context,
+            provider: parsed.provider,
+            model: parsed.model,
+            voice: parsed.voice,
+            savedPreference: loadLivePreference(),
+          });
+          saveLivePreference({
+            provider: target.provider,
+            model: target.model,
+            ...(target.voice ? { voice: target.voice } : {}),
+          });
+          const voiceSuffix = target.voice ? ` (${target.voice})` : "";
+          context.ui.notify(
+            `Default live voice set to ${target.provider}:${target.model}${voiceSuffix}`,
+            "info",
+          );
+        } catch (cause) {
+          context.ui.notify(
+            cause instanceof Error ? cause.message : String(cause),
+            "error",
+          );
+        }
+        return;
+      }
       await runtime.toggle(
         context,
-        args.trim() || "sol",
+        {
+          provider: parsed.provider,
+          model: parsed.model,
+          voice: parsed.voice,
+        },
         pi.getFlag(LIVE_TRANSCRIPT_LIMIT_FLAG),
       );
     },
@@ -617,11 +727,11 @@ export default function piLiveCodex(pi: ExtensionAPI): void {
   });
 
   pi.registerShortcut("ctrl+l", {
-    description: "Toggle gpt-live-1-codex voice mode",
+    description: "Toggle live voice mode",
     handler: async (context) => {
       await runtime.toggle(
         context,
-        "sol",
+        {},
         pi.getFlag(LIVE_TRANSCRIPT_LIMIT_FLAG),
       );
     },

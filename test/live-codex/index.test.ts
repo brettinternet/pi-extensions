@@ -6,7 +6,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import piLiveCodex, {
   combineRestoredDrafts,
+  LIVE_MODEL_FLAG,
+  LIVE_PROVIDER_FLAG,
   LIVE_TRANSCRIPT_LIMIT_FLAG,
+  LIVE_VOICE_FLAG,
   parseTranscriptLimit,
 } from "../../extensions/live-codex/index.ts";
 
@@ -31,22 +34,22 @@ test("parses the live transcript limit as a positive safe integer", () => {
   }
 });
 
-test("registers the string limit flag and rejects invalid values before voice starts", async () => {
-  let flagName: string | undefined;
-  let flagOptions: Parameters<ExtensionAPI["registerFlag"]>[1] | undefined;
+test("registers live flags and rejects invalid transcript limits before voice starts", async () => {
+  const registeredFlags = new Map<
+    string,
+    Parameters<ExtensionAPI["registerFlag"]>[1]
+  >();
   let command: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
-  let flagValue: string | undefined = "not-a-number";
+  const flagValues: Record<string, string | undefined> = {
+    [LIVE_TRANSCRIPT_LIMIT_FLAG]: "not-a-number",
+  };
   const notifications: string[] = [];
   let editorChanged = false;
   const pi = {
     registerFlag: (name: string, options: Parameters<ExtensionAPI["registerFlag"]>[1]) => {
-      flagName = name;
-      flagOptions = options;
+      registeredFlags.set(name, options);
     },
-    getFlag: (name: string) => {
-      assert.equal(name, LIVE_TRANSCRIPT_LIMIT_FLAG);
-      return flagValue;
-    },
+    getFlag: (name: string) => flagValues[name],
     registerCommand: (name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) => {
       if (name === "live") command = options;
     },
@@ -57,18 +60,22 @@ test("registers the string limit flag and rejects invalid values before voice st
 
   piLiveCodex(pi);
 
-  assert.equal(flagName, LIVE_TRANSCRIPT_LIMIT_FLAG);
-  assert.deepEqual(flagOptions, {
+  assert.deepEqual(registeredFlags.get(LIVE_TRANSCRIPT_LIMIT_FLAG), {
     type: "string",
     description: "Number of live transcript utterances to retain",
     default: "4",
   });
+  assert.ok(registeredFlags.has(LIVE_PROVIDER_FLAG));
+  assert.ok(registeredFlags.has(LIVE_MODEL_FLAG));
+  assert.ok(registeredFlags.has(LIVE_VOICE_FLAG));
   assert.deepEqual(command!.getArgumentCompletions?.("mar"), [
     { value: "marin", label: "marin", description: "Realtime voice" },
   ]);
   assert.deepEqual(command!.getArgumentCompletions?.("sol"), [
     { value: "sol", label: "sol", description: "Default voice" },
   ]);
+  const orVoices = await command!.getArgumentCompletions?.("openrouter ");
+  assert.ok(orVoices?.some((item) => item.label === "marin"));
 
   const context = {
     mode: "tui",
