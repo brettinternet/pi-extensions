@@ -1,0 +1,5 @@
+#!/usr/bin/env -S node --experimental-strip-types
+import { runCli } from "../extensions/sandbox/cli.ts";
+
+const exitCode = await runCli(process.argv.slice(2));
+process.exit(exitCode);

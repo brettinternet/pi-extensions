@@ -4,6 +4,9 @@
   "private": true,
   "description": "Personal extensions and themes for the Pi coding agent",
   "type": "module",
+  "bin": {
+    "pi-sandbox": "./bin/pi-sandbox"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -21,6 +24,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.84",
     "@oh-my-pi/pi-natives": "19.4.4",
     "jsonc-parser": "^3.3.1",
     "vscode-jsonrpc": "^10.0.2",
