@@ -713,6 +713,63 @@ export async function runSandboxProbeSuite(options: {
         detail: `allow=${dcgAllow.status}, deny=${dcgDeny.status}`,
       });
 
+      const miseExec = await runInSandbox("mise exec -- node -v");
+      rows.push({
+        id: "dev-mise-exec",
+        category: "allowed",
+        label: "mise exec -- node -v in dev",
+        passed: miseExec.status === 0 && miseExec.stdout.startsWith("v"),
+        detail: summarize(miseExec),
+      });
+
+      // Verify git push to a scratch branch succeeds inside dev (using a local bare remote
+      // in $TMPDIR so no external remote is mutated during automated probes).
+      const scratchPush = await runInSandbox(
+        "remote=$(mktemp -d) && git init --bare \"$remote\" >/dev/null && git checkout -b scratch-probe >/dev/null && echo scratch >> README.md && git add README.md && git commit -m 'scratch push' >/dev/null && git push \"$remote\" scratch-probe:refs/heads/scratch-probe && rm -rf \"$remote\""
+      );
+      rows.push({
+        id: "dev-git-push-scratch",
+        category: "allowed",
+        label: "git push to a scratch branch in dev",
+        passed: scratchPush.status === 0,
+        detail: summarize(scratchPush),
+      });
+
+      // Verify SSH agent is reachable in dev when the host agent has loaded keys.
+      const hostSshKeys = await runShellAsync("ssh-add -l", {
+        cwd: fixture.worktree,
+        env: process.env as Record<string, string>,
+        timeoutMs: 5_000,
+      });
+      if (hostSshKeys.status === 0 && hostSshKeys.stdout.includes("SHA256:")) {
+        const devSsh = await runInSandbox("ssh-add -l");
+        rows.push({
+          id: "dev-ssh-agent",
+          category: "allowed",
+          label: "SSH agent keys reachable in dev",
+          passed: devSsh.status === 0 && devSsh.stdout.includes("SHA256:"),
+          detail: summarize(devSsh),
+        });
+      }
+
+      if (platform === "darwin") {
+        const hostGh = await runShellAsync("gh auth token", {
+          cwd: fixture.worktree,
+          env: process.env as Record<string, string>,
+          timeoutMs: 5_000,
+        });
+        if (hostGh.status === 0 && hostGh.stdout.length > 0) {
+          const devGh = await runInSandbox("gh auth token");
+          rows.push({
+            id: "dev-gh-token",
+            category: "allowed",
+            label: "gh auth token (Keychain) reachable in dev",
+            passed: devGh.status === 0 && devGh.stdout.length > 0,
+            detail: `exit=${devGh.status} (token_len=${devGh.stdout.length})`,
+          });
+        }
+      }
+
       const dockerSock = join(home, ".colima", "default", "docker.sock");
       if (existsSync(dockerSock)) {
         const dockerProbe = await runInSandbox(
@@ -738,6 +795,15 @@ export async function runSandboxProbeSuite(options: {
           label: "Herdr control Unix socket reachable in dev",
           passed: herdrProbe.status === 0 && herdrProbe.stdout.includes("CONNECTED"),
           detail: summarize(herdrProbe),
+        });
+
+        const hcLs = await runInSandbox("hc ls --json");
+        rows.push({
+          id: "dev-hc-ls",
+          category: "allowed",
+          label: "hc ls --json (Herdr supervisor control) in dev",
+          passed: hcLs.status === 0 && (hcLs.stdout.startsWith("{") || hcLs.stdout.startsWith("[")),
+          detail: `exit=${hcLs.status}`,
         });
       }
 

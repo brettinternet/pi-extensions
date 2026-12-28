@@ -23,6 +23,7 @@ import {
   type JobChannelFactory,
   type JobControlChannel,
 } from "./runner.ts";
+import { wrapCommandWithActiveSandbox } from "../sandbox/runtime.ts";
 import { renderHerdrJobMessage } from "./message.ts";
 import {
   createJobTransport,
@@ -915,6 +916,12 @@ export function registerHerdrJobs(
     const useCoreNative =
       transport.runtime === "herdr-core" &&
       typeof transport.startTerminal === "function";
+    const wrappedLaunch = await wrapCommandWithActiveSandbox(command, cwd, {
+      env,
+      unsetInShell: useCoreNative,
+    });
+    const launchCommand = wrappedLaunch.command;
+    const launchEnv = wrappedLaunch.sandboxed ? wrappedLaunch.env : undefined;
     const channel = useCoreNative ? undefined : await channelFactory.create();
     let createdPaneId: string | undefined;
     let createdJob: ManagedJob | undefined;
@@ -922,7 +929,7 @@ export function registerHerdrJobs(
     try {
       const pane = useCoreNative
         ? await transport.startTerminal!({
-            command,
+            command: launchCommand,
             cwd,
             focus,
             label,
@@ -1018,8 +1025,9 @@ export function registerHerdrJobs(
         // Hand the real command over the Unix socket AFTER subscribing to Herdr events:
         // zero startup-before-subscribe race and zero command text echoed in PTY scrollback.
         await channel.start({
-          command,
+          command: launchCommand,
           cwd,
+          ...(launchEnv ? { env: launchEnv } : {}),
           label,
           printExitStatus: !closeOnExit,
         });

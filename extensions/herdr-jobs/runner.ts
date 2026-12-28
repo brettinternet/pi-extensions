@@ -6,6 +6,7 @@ import { join } from "node:path";
 export interface JobLaunchPayload {
   readonly command: string;
   readonly cwd: string;
+  readonly env?: Record<string, string>;
   readonly label?: string;
   readonly printExitStatus: boolean;
 }
@@ -105,7 +106,11 @@ function handleLine(line) {
     const shell = process.platform === "win32" ? (process.env.ComSpec || "cmd.exe") : "/bin/sh";
     const args = process.platform === "win32" ? ["/d", "/s", "/c", msg.command] : ["-c", msg.command];
     try {
-      child = spawn(shell, args, { cwd: msg.cwd, stdio: "inherit" });
+      child = spawn(shell, args, {
+        cwd: msg.cwd,
+        env: msg.env && typeof msg.env === "object" ? msg.env : process.env,
+        stdio: "inherit",
+      });
     } catch (error) {
       process.stderr.write("[herdr-job] failed to spawn: " + String(error) + "\\n");
       finished = true;

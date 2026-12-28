@@ -64,7 +64,8 @@
       "./extensions/agent-state/index.ts",
       "./extensions/herdr-jobs/index.ts",
       "./extensions/herdr-watch/index.ts",
-      "./extensions/until/index.ts"
+      "./extensions/until/index.ts",
+      "./extensions/sandbox/index.ts"
     ],
     "themes": [
       "./themes/terminal.json"
