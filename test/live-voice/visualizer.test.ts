@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { LiveVisualizer, type LiveVisualizerOptions } from "../../extensions/live-codex/visualizer.ts";
+import { LiveVisualizer, type LiveVisualizerOptions } from "../../extensions/live-voice/visualizer.ts";
 
 function createVisualizer(
   transcriptLimit?: number,

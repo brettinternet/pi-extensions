@@ -7,12 +7,12 @@ import {
   buildSessionContextAppend,
   chunkLiveContext,
   parseLiveServerEvent,
-} from "../../extensions/live-codex/protocol.ts";
+} from "../../extensions/live-voice/protocol.ts";
 import {
   buildLiveSidebandUrl,
   getCodexAccountId,
   parseLiveCallId,
-} from "../../extensions/live-codex/transport.ts";
+} from "../../extensions/live-voice/transport.ts";
 
 describe("Frameless Bidi protocol", () => {
   test("parses client delegations", () => {

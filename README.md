@@ -10,7 +10,7 @@ Extensions and a theme for the [Pi coding agent](https://pi.dev).
 | [Agent State](extensions/agent-state/README.md) | Reports Pi and async subagent activity via OSC 7501 and Herdr |
 | [Herdr Jobs](extensions/herdr-jobs/README.md) | Foreground-visible Herdr background jobs and output monitors via `herdr_job` |
 | [Herdr Watch](extensions/herdr-watch/README.md) | Event-driven Herdr agent watcher and live status widget via `herdr_watch` |
-| [Live Codex](extensions/live-codex/README.md) | Voice mode backed by OpenAI Codex |
+| [Live Voice](extensions/live-voice/README.md) | Realtime voice mode via OpenRouter, OpenAI Codex, OpenAI, Google Gemini, and xAI |
 | [Loop](extensions/loop/README.md) | `/loop 10 <prompt>` runs a prompt in fresh sessions |
 | [Progress](extensions/progress/README.md) | Shows agent activity below the editor |
 | [Prompt History](extensions/prompt-history/README.md) | `Ctrl+R` searches past prompts |
@@ -40,7 +40,7 @@ pi install npm:@brettinternet/pi-copy-prompt
 pi install npm:@brettinternet/pi-loop
 pi install npm:@brettinternet/pi-progress
 pi install npm:pi-agent-state
-pi install npm:pi-live-codex
+pi install npm:pi-live-voice
 pi install npm:pi-title
 pi install npm:pi-until
 pi install npm:pi-wait

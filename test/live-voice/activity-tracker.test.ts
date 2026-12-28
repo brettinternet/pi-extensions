@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ActivityTracker } from "../../extensions/live-codex/activity-tracker.ts";
+import { ActivityTracker } from "../../extensions/live-voice/activity-tracker.ts";
 import type {
   BackgroundActivityFinished,
   BackgroundActivityStarted,
-} from "../../extensions/live-codex/background-activity.ts";
+} from "../../extensions/live-voice/background-activity.ts";
 
 function started(
   provider: string,

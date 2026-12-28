@@ -4,7 +4,7 @@ import {
   type LiveAudioCapture,
   LocalLiveMedia,
   type LivePeer,
-} from "../../extensions/live-codex/media.ts";
+} from "../../extensions/live-voice/media.ts";
 
 type OnAudio = (error: Error | null, samples: Float32Array) => void;
 

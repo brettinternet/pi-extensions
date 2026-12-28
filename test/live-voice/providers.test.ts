@@ -14,7 +14,7 @@ import {
   parseLiveCommandArgs,
   resolveLiveTarget,
   saveLivePreference,
-} from "../../extensions/live-codex/providers.ts";
+} from "../../extensions/live-voice/providers.ts";
 
 function fakeContext(
   configuredProviders: string[],

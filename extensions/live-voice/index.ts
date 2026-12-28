@@ -126,7 +126,7 @@ class VoiceRelayCommand {
     const relay = this.#relay;
     if (!relay) return "Voice relay is not running";
     const ownerHost = relay.ownerHost();
-    return `Voice relay ${ownerHost ? `in use by ${ownerHost}` : "idle"} at ${RELAY_SOCKET_DISPLAY_PATH}. Forward it with:\nssh -N -R /home/<user>/.pi/live-codex-relay.sock:${relay.path} <host>`;
+    return `Voice relay ${ownerHost ? `in use by ${ownerHost}` : "idle"} at ${RELAY_SOCKET_DISPLAY_PATH}. Forward it with:\nssh -N -R /home/<user>/.pi/live-voice-relay.sock:${relay.path} <host>`;
   }
 
   #showStatus(): void {
@@ -135,7 +135,7 @@ class VoiceRelayCommand {
     if (!ui) return;
     const ownerHost = relay?.ownerHost();
     ui.setStatus(
-      "pi-live-codex-relay",
+      "pi-live-voice-relay",
       relay
         ? ownerHost
           ? ui.theme.fg("success", `⇄ ${ownerHost}`)
@@ -645,7 +645,7 @@ async function showLiveModels(
   context.ui.notify(sections.join("\n\n"), "info");
 }
 
-export default function piLiveCodex(pi: ExtensionAPI): void {
+export default function piLiveVoice(pi: ExtensionAPI): void {
   const runtime = new LiveExtensionRuntime(pi);
 
   pi.registerFlag(LIVE_TRANSCRIPT_LIMIT_FLAG, {

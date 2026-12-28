@@ -1,18 +1,32 @@
 {
-  "name": "pi-live-codex",
-  "version": "0.1.12",
-  "description": "Realtime gpt-live-1-codex voice frontend for the Pi coding agent",
-  "type": "module",
+  "name": "pi-live-voice",
+  "version": "0.2.0",
+  "description": "Multi-provider realtime voice frontend for the Pi coding agent",
   "license": "MIT",
+  "type": "module",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/brettinternet/pi-extensions.git",
-    "directory": "extensions/live-codex"
+    "directory": "extensions/live-voice"
   },
-  "homepage": "https://github.com/brettinternet/pi-extensions#live-codex",
+  "homepage": "https://github.com/brettinternet/pi-extensions#live-voice",
   "bugs": {
     "url": "https://github.com/brettinternet/pi-extensions/issues"
   },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "openrouter",
+    "openai-realtime",
+    "openai-codex",
+    "gemini-live",
+    "xai",
+    "voice",
+    "speech"
+  ],
   "files": [
     "*.ts",
     "*.cts",
@@ -20,17 +34,11 @@
     "README.md",
     "global-voice-broker.md"
   ],
-  "publishConfig": {
-    "access": "public"
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
   },
-  "keywords": [
-    "pi-package",
-    "pi-extension",
-    "openai-codex",
-    "gpt-live-1-codex",
-    "voice",
-    "speech"
-  ],
   "engines": {
     "node": ">=22.19.0"
   },
@@ -43,10 +51,5 @@
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
-  },
-  "pi": {
-    "extensions": [
-      "./index.ts"
-    ]
   }
 }

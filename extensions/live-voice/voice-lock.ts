@@ -18,12 +18,12 @@ import {
   type Socket,
 } from "node:net";
 
-const LOCK_DIRECTORY = join(homedir(), ".pi", "pi-live-codex.lock");
+const LOCK_DIRECTORY = join(homedir(), ".pi", "pi-live-voice.lock");
 const OWNER_FILE = "owner.json";
 const INCOMPLETE_LOCK_STALE_MS = 5_000;
 const CONTROL_VERSION = 1;
-const CONTROL_REQUEST_TYPE = "pi-live-codex.handoff.request";
-const CONTROL_RESPONSE_TYPE = "pi-live-codex.handoff.response";
+const CONTROL_REQUEST_TYPE = "pi-live-voice.handoff.request";
+const CONTROL_RESPONSE_TYPE = "pi-live-voice.handoff.response";
 const MAX_CONTROL_PAYLOAD_BYTES = 16 * 1024;
 const MAX_CONTROL_REASON_CHARS = 2_000;
 const MAX_SESSION_ID_CHARS = 512;

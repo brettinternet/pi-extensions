@@ -55,7 +55,7 @@ import type { LivePhase } from "./visualizer.ts";
 import type { VoiceLockHandoffResponse } from "./voice-lock.ts";
 
 const OUTPUT_RELEASE_DELAY_MS = 250;
-const LIVE_DELEGATION_MESSAGE_TYPE = "pi-live-codex-delegation";
+const LIVE_DELEGATION_MESSAGE_TYPE = "pi-live-voice-delegation";
 const STATUS_REQUEST = "[[live:status]]";
 const CANCEL_CURRENT_REQUEST = "[[live:cancel-current]]";
 const CANCEL_JOB_REQUEST = /^\[\[live:cancel-job ([A-Za-z0-9-]+)\]\]$/;
@@ -1183,7 +1183,7 @@ export class LiveSession {
     activity?: Pick<BackgroundActivityStarted, "provider" | "activityId" | "kind" | "workspaceId">,
     details: Record<string, unknown> = {},
   ): void {
-    this.#pi.appendEntry("pi-live-codex-activity", {
+    this.#pi.appendEntry("pi-live-voice-activity", {
       version: 1,
       type,
       ...(delegationId ? { delegationId } : {}),

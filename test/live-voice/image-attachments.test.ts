@@ -7,7 +7,7 @@ import {
   droppedFilePaths,
   isDroppedFilePaste,
   loadDroppedImages,
-} from "../../extensions/live-codex/image-attachments.ts";
+} from "../../extensions/live-voice/image-attachments.ts";
 
 test("parses quoted and escaped dropped image paths", () => {
   assert.deepEqual(

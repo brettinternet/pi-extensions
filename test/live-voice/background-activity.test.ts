@@ -16,7 +16,7 @@ import {
   SUBAGENT_PROVIDER,
   SUBAGENT_RPC_REPLY_PREFIX,
   SUBAGENT_RPC_REQUEST_EVENT,
-} from "../../extensions/live-codex/background-activity.ts";
+} from "../../extensions/live-voice/background-activity.ts";
 
 class EventBus {
   readonly handlers = new Map<string, Set<(value: unknown) => void>>();

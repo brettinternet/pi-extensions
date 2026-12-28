@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { PcmLiveMedia, PcmLiveMediaCallbacks } from "../../extensions/live-codex/pcm-media.ts";
+import type { PcmLiveMedia, PcmLiveMediaCallbacks } from "../../extensions/live-voice/pcm-media.ts";
 import {
   buildDelegationContextAppend,
   buildSessionContextAppend,
   type LiveServerEvent,
-} from "../../extensions/live-codex/protocol.ts";
-import { GeminiLiveWsTransport } from "../../extensions/live-codex/transport-gemini-ws.ts";
-import { GptLiveWsTransport } from "../../extensions/live-codex/transport-gpt-live-ws.ts";
+} from "../../extensions/live-voice/protocol.ts";
+import { GeminiLiveWsTransport } from "../../extensions/live-voice/transport-gemini-ws.ts";
+import { GptLiveWsTransport } from "../../extensions/live-voice/transport-gpt-live-ws.ts";
 import {
   RealtimeWsTransport,
   type RealtimeWsSocket,
-} from "../../extensions/live-codex/transport-realtime-ws.ts";
+} from "../../extensions/live-voice/transport-realtime-ws.ts";
 
 class FakeSocket implements RealtimeWsSocket {
   readyState = 0; // CONNECTING

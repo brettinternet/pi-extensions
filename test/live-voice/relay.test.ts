@@ -6,19 +6,19 @@ import { test } from "node:test";
 import type {
   LiveMedia,
   LiveMediaCallbacks,
-} from "../../extensions/live-codex/media.ts";
+} from "../../extensions/live-voice/media.ts";
 import type {
   PcmLiveMedia,
   PcmLiveMediaCallbacks,
-} from "../../extensions/live-codex/pcm-media.ts";
+} from "../../extensions/live-voice/pcm-media.ts";
 import {
   connectVoiceRelay,
   connectVoiceRelayPcm,
   requestVoiceRelayHandoff,
   startVoiceRelay,
   voiceRelayOwner,
-} from "../../extensions/live-codex/relay.ts";
-import type { VoiceLockHandoffResponse } from "../../extensions/live-codex/voice-lock.ts";
+} from "../../extensions/live-voice/relay.ts";
+import type { VoiceLockHandoffResponse } from "../../extensions/live-voice/voice-lock.ts";
 
 class FakeMedia implements LiveMedia {
   readonly calls: string[] = [];

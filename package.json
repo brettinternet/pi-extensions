@@ -53,7 +53,7 @@
     "extensions": [
       "./extensions/ask-user-question/index.ts",
       "./extensions/copy-prompt/index.ts",
-      "./extensions/live-codex/index.ts",
+      "./extensions/live-voice/index.ts",
       "./extensions/loop/index.ts",
       "./extensions/wait/index.ts",
       "./extensions/progress/index.ts",

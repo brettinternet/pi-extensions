@@ -16,10 +16,10 @@ import {
   requestVoiceLockHandoff,
   VoiceLockHeldError,
   type VoiceLockOwner,
-} from "../../extensions/live-codex/voice-lock.ts";
+} from "../../extensions/live-voice/voice-lock.ts";
 
 test("only one live session can hold the voice lock", async () => {
-  const parent = mkdtempSync(join(tmpdir(), "pi-live-codex-test-"));
+  const parent = mkdtempSync(join(tmpdir(), "pi-live-voice-test-"));
   const directory = join(parent, "voice.lock");
   const first = await acquireVoiceLock("first", directory);
 
@@ -41,7 +41,7 @@ test("only one live session can hold the voice lock", async () => {
 });
 
 test("release can be retried after cleanup fails", async () => {
-  const parent = mkdtempSync(join(tmpdir(), "pi-live-codex-test-"));
+  const parent = mkdtempSync(join(tmpdir(), "pi-live-voice-test-"));
   const directory = join(parent, "voice.lock");
   const lock = await acquireVoiceLock("session", directory);
   const obstruction = join(directory, "unexpected");
@@ -54,7 +54,7 @@ test("release can be retried after cleanup fails", async () => {
 });
 
 test("a stale incomplete lock is recovered", async () => {
-  const parent = mkdtempSync(join(tmpdir(), "pi-live-codex-test-"));
+  const parent = mkdtempSync(join(tmpdir(), "pi-live-voice-test-"));
   const directory = join(parent, "voice.lock");
   mkdirSync(directory);
   writeFileSync(
@@ -119,7 +119,7 @@ async function rawControlRequest(
 }
 
 test("an authenticated handoff releases the old lock and allows acquisition", async () => {
-  const parent = mkdtempSync(join(tmpdir(), "pi-live-codex-test-"));
+  const parent = mkdtempSync(join(tmpdir(), "pi-live-voice-test-"));
   const directory = join(parent, "voice.lock");
   const first = await acquireVoiceLock("first", directory);
   const owner = await currentOwner(directory);
@@ -140,13 +140,13 @@ test("an authenticated handoff releases the old lock and allows acquisition", as
 });
 
 test("the control server rejects an unauthenticated handoff", async () => {
-  const parent = mkdtempSync(join(tmpdir(), "pi-live-codex-test-"));
+  const parent = mkdtempSync(join(tmpdir(), "pi-live-voice-test-"));
   const directory = join(parent, "voice.lock");
   const first = await acquireVoiceLock("first", directory);
   const owner = await currentOwner(directory);
   const response = await rawControlRequest(owner, {
     version: 1,
-    type: "pi-live-codex.handoff.request",
+    type: "pi-live-voice.handoff.request",
     token: "wrong-token",
     requesterSessionId: "second",
   });
@@ -157,7 +157,7 @@ test("the control server rejects an unauthenticated handoff", async () => {
 });
 
 test("the current owner can refuse a handoff with an actionable blocker", async () => {
-  const parent = mkdtempSync(join(tmpdir(), "pi-live-codex-test-"));
+  const parent = mkdtempSync(join(tmpdir(), "pi-live-voice-test-"));
   const directory = join(parent, "voice.lock");
   const first = await acquireVoiceLock("first", directory);
   const owner = await currentOwner(directory);
@@ -175,7 +175,7 @@ test("the current owner can refuse a handoff with an actionable blocker", async 
 });
 
 test("a handoff response is bounded by the requester timeout", async () => {
-  const parent = mkdtempSync(join(tmpdir(), "pi-live-codex-test-"));
+  const parent = mkdtempSync(join(tmpdir(), "pi-live-voice-test-"));
   const directory = join(parent, "voice.lock");
   const first = await acquireVoiceLock("first", directory);
   const owner = await currentOwner(directory);

@@ -4,14 +4,14 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import piLiveCodex, {
+import piLiveVoice, {
   combineRestoredDrafts,
   LIVE_MODEL_FLAG,
   LIVE_PROVIDER_FLAG,
   LIVE_TRANSCRIPT_LIMIT_FLAG,
   LIVE_VOICE_FLAG,
   parseTranscriptLimit,
-} from "../../extensions/live-codex/index.ts";
+} from "../../extensions/live-voice/index.ts";
 
 test("restores pre-live drafts and pending notes in a deterministic order", () => {
   assert.equal(combineRestoredDrafts("draft", "typed note"), "draft\n\ntyped note");
@@ -58,7 +58,7 @@ test("registers live flags and rejects invalid transcript limits before voice st
     events: { on: () => () => {} },
   } as unknown as ExtensionAPI;
 
-  piLiveCodex(pi);
+  piLiveVoice(pi);
 
   assert.deepEqual(registeredFlags.get(LIVE_TRANSCRIPT_LIMIT_FLAG), {
     type: "string",

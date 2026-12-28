@@ -18,8 +18,8 @@ import type { VoiceLockHandoffResponse } from "./voice-lock.ts";
 // Each connection is either one call's media (after "hello") or a short
 // status/handoff probe. Messages are newline-delimited JSON in both
 // directions: {id?, method, params?} and {id, result | error}.
-export const RELAY_SOCKET_PATH = join(homedir(), ".pi", "live-codex-relay.sock");
-export const RELAY_SOCKET_DISPLAY_PATH = "~/.pi/live-codex-relay.sock";
+export const RELAY_SOCKET_PATH = join(homedir(), ".pi", "live-voice-relay.sock");
+export const RELAY_SOCKET_DISPLAY_PATH = "~/.pi/live-voice-relay.sock";
 const PROTOCOL_VERSION = 1;
 const MAX_LINE_CHARS = 1024 * 1024;
 const MAX_FIELD_CHARS = 512;
@@ -286,7 +286,7 @@ export async function startVoiceRelay(
         case "hello": {
           if (args.version !== PROTOCOL_VERSION) {
             throw new Error(
-              `Voice relay protocol mismatch (relay ${PROTOCOL_VERSION}, client ${String(args.version)}). Update pi-live-codex on both machines.`,
+              `Voice relay protocol mismatch (relay ${PROTOCOL_VERSION}, client ${String(args.version)}). Update pi-live-voice on both machines.`,
             );
           }
           if (media || pcmMedia) return { version: PROTOCOL_VERSION };

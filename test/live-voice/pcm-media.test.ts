@@ -5,7 +5,7 @@ import {
   LocalPcmLiveMedia,
   pcm16Base64ToFloat32,
   type LiveAudioPlayback,
-} from "../../extensions/live-codex/pcm-media.ts";
+} from "../../extensions/live-voice/pcm-media.ts";
 
 test("round-trips Float32 samples through little-endian PCM16 base64", () => {
   const input = new Float32Array([-1, -0.5, 0, 0.5, 1]);

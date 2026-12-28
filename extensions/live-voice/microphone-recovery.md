@@ -27,7 +27,7 @@ The macOS `AudioCapture` should:
 ## After an upstream release
 
 1. Verify the released API's recovery and error semantics.
-2. Bump `@oh-my-pi/pi-natives` in `package.json`, `extensions/live-codex/package.json`, and `bun.lock`.
+2. Bump `@oh-my-pi/pi-natives` in `package.json`, `extensions/live-voice/package.json`, and `bun.lock`.
 3. Remove redundant watchdog behavior, but keep a visible failure when native recovery fails.
 4. Preserve pause, resume, stop, stale-callback rejection, and single-recorder ownership.
 5. Update `README.md` and controller tests to describe native behavior.
@@ -39,4 +39,4 @@ The macOS `AudioCapture` should:
 - Handoff pause and resume release and recreate capture.
 - Muting doesn't trigger stall recovery; callbacks remain the heartbeat.
 - No timers, recorder handles, or stale callbacks survive pause, stop, failed startup, or recovery.
-- `bun run check`, `bun test test/live-codex/controller.test.ts`, and `bun test` pass.
+- `bun run check`, `bun test test/live-voice/controller.test.ts`, and `bun test` pass.

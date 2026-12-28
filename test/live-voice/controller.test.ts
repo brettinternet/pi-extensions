@@ -11,13 +11,13 @@ import {
   BACKGROUND_ACTIVITY_SNAPSHOT_REPLY_PREFIX,
   type BackgroundActivityFinished,
   type BackgroundActivityStarted,
-} from "../../extensions/live-codex/background-activity.ts";
+} from "../../extensions/live-voice/background-activity.ts";
 import {
   CONFIRMATION_ACKNOWLEDGED_PREFIX,
   CONFIRMATION_RELEASED_PREFIX,
   CONFIRMATION_RESOLVED_PREFIX,
   type ConfirmationRequest,
-} from "../../extensions/live-codex/confirmation.ts";
+} from "../../extensions/live-voice/confirmation.ts";
 import {
   isForegroundCancellation,
   LiveSession,
@@ -25,12 +25,12 @@ import {
   type LiveSessionCallbacks,
   type LiveTransport,
   OutputActivityLatch,
-} from "../../extensions/live-codex/controller.ts";
+} from "../../extensions/live-voice/controller.ts";
 import type {
   LiveClientMessage,
   LiveServerEvent,
-} from "../../extensions/live-codex/protocol.ts";
-import type { LiveTransportOptions } from "../../extensions/live-codex/transport.ts";
+} from "../../extensions/live-voice/protocol.ts";
+import type { LiveTransportOptions } from "../../extensions/live-voice/transport.ts";
 
 class EventBus {
   readonly handlers = new Map<string, Set<(value: unknown) => void>>();
