@@ -1,6 +1,6 @@
 {
   "name": "pi-live-voice",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Multi-provider realtime voice frontend for the Pi coding agent",
   "license": "MIT",
   "type": "module",

@@ -229,6 +229,99 @@ test("RealtimeWsTransport handles setup, non-fatal errors, barge-in, and fast vs
   assert.equal(media.closed, true);
 });
 
+test("RealtimeWsTransport retries session.update after stripping rejected optional fields during connect", async () => {
+  const socket = new FakeSocket();
+  const events: LiveServerEvent[] = [];
+
+  const transport = new RealtimeWsTransport({
+    profile: {
+      url: "wss://openrouter.ai/api/alpha/realtime?model=openai%2Fgpt-realtime-2.1",
+      delegationMode: "function-call",
+      inputSampleRate: 24_000,
+      outputSampleRate: 24_000,
+      transcriptionConfig: { model: "gpt-transcribe" },
+    },
+    getApiKey: async () => "or-key",
+    sessionId: "sess-retry",
+    instructions: "Be brief.",
+    voice: "marin",
+    callbacks: {
+      onEvent: (event) => events.push(event),
+      onInputLevel: () => {},
+      onOutputLevel: () => {},
+      onMicrophoneRestarted: () => {},
+      onHandoffRequest: async () => ({ accepted: true }),
+    },
+    openPcmMedia: async (callbacks) => new FakePcmMedia(callbacks),
+    createSocket: () => socket,
+  });
+
+  const connectPromise = transport.connect();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  socket.emitOpen();
+  assert.equal(socket.sent.length, 1);
+
+  // Simulate Azure Voice Live rejecting transcription with unpriced_option.
+  socket.emitJson({
+    type: "error",
+    error: {
+      code: "unpriced_option",
+      param: "session.audio.input.transcription.model",
+      message: "transcription model unsupported",
+    },
+  });
+  assert.equal(socket.sent.length, 2);
+  const retriedSession = socket.sent[1]?.session as Record<string, unknown>;
+  const retriedAudio = retriedSession.audio as Record<string, Record<string, unknown>>;
+  assert.equal("transcription" in retriedAudio.input!, false);
+
+  socket.emitJson({ type: "session.updated", session: { id: "rt-retry" } });
+  await connectPromise;
+  assert.equal(events[0]?.type, "session.started");
+
+  await transport.close();
+});
+
+test("RealtimeWsTransport fails fast instead of timing out on unrecoverable setup errors", async () => {
+  const socket = new FakeSocket();
+
+  const transport = new RealtimeWsTransport({
+    profile: {
+      url: "wss://openrouter.ai/api/alpha/realtime?model=openai%2Fgpt-realtime-2.1",
+      delegationMode: "function-call",
+      inputSampleRate: 24_000,
+      outputSampleRate: 24_000,
+      transcriptionConfig: null,
+    },
+    getApiKey: async () => "or-key",
+    sessionId: "sess-fail",
+    instructions: "Be brief.",
+    callbacks: {
+      onEvent: () => {},
+      onInputLevel: () => {},
+      onOutputLevel: () => {},
+      onMicrophoneRestarted: () => {},
+      onHandoffRequest: async () => ({ accepted: true }),
+    },
+    openPcmMedia: async (callbacks) => new FakePcmMedia(callbacks),
+    createSocket: () => socket,
+  });
+
+  const connectPromise = transport.connect();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  socket.emitOpen();
+  socket.emitJson({
+    type: "error",
+    error: {
+      code: "unsupported_option",
+      param: "session.tools",
+      message: "tools are not supported on this endpoint",
+    },
+  });
+
+  await assert.rejects(connectPromise, /unsupported_option.*tools/);
+});
+
 test("RealtimeWsTransport supports Meta Muse native client delegation", async () => {
   const socket = new FakeSocket();
   const events: LiveServerEvent[] = [];

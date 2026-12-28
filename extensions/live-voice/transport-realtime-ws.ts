@@ -174,6 +174,60 @@ export function buildRealtimeSessionUpdate(
   return { type: "session.update", session };
 }
 
+const MAX_SESSION_UPDATE_RETRIES = 4;
+
+function stripRejectedSessionOption(
+  payload: Record<string, unknown>,
+  param: string,
+): boolean {
+  const session = isObject(payload.session) ? payload.session : undefined;
+  if (!session) return false;
+  const audio = isObject(session.audio) ? session.audio : undefined;
+  const input = isObject(audio?.input) ? audio.input : undefined;
+  const output = isObject(audio?.output) ? audio.output : undefined;
+
+  if (param.includes("transcription") && input && "transcription" in input) {
+    delete input.transcription;
+    return true;
+  }
+  if (param.includes("turn_detection") && input && "turn_detection" in input) {
+    delete input.turn_detection;
+    return true;
+  }
+  if (param.includes("voice") && output && "voice" in output) {
+    delete output.voice;
+    return true;
+  }
+  if (param.includes("audio.output.format") && output && "format" in output) {
+    delete output.format;
+    return true;
+  }
+  if (param.includes("output_modalities") && "output_modalities" in session) {
+    delete session.output_modalities;
+    return true;
+  }
+  return false;
+}
+
+function parseUnexpectedResponseError(statusCode: number | undefined, body: string): string {
+  const status = statusCode ? ` (${statusCode})` : "";
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (isObject(parsed)) {
+      const err = isObject(parsed.error) ? parsed.error : parsed;
+      if (typeof err.message === "string" && err.message.trim()) {
+        return `Realtime voice connection rejected${status}: ${err.message.trim()}`;
+      }
+    }
+  } catch {
+    // Plain text response body.
+  }
+  const normalized = body.trim().replaceAll(/\s+/g, " ").slice(0, 300);
+  return normalized
+    ? `Realtime voice connection rejected${status}: ${normalized}`
+    : `Realtime voice connection rejected${status}`;
+}
+
 export class RealtimeWsTransport implements LiveTransport {
   readonly #options: RealtimeWsTransportOptions;
   readonly #fastGraceMs: number;
@@ -186,6 +240,8 @@ export class RealtimeWsTransport implements LiveTransport {
   #muted = false;
   #reportedFailure = false;
   #sessionStarted = false;
+  #pendingSessionUpdate: Record<string, unknown> | undefined;
+  #sessionUpdateRetries = 0;
   #userSpeaking = false;
   #responseInFlight = false;
   #pendingResponseCreate = false;
@@ -320,18 +376,31 @@ export class RealtimeWsTransport implements LiveTransport {
       }
       opened = true;
       this.#socket = socket;
+      this.#sessionUpdateRetries = 0;
+      this.#pendingSessionUpdate = buildRealtimeSessionUpdate(
+        profile,
+        this.#options.instructions,
+        this.#options.voice,
+      );
       try {
-        socket.send(JSON.stringify(
-          buildRealtimeSessionUpdate(
-            profile,
-            this.#options.instructions,
-            this.#options.voice,
-          ),
-        ));
+        socket.send(JSON.stringify(this.#pendingSessionUpdate));
       } catch (cause) {
         finishError(cause instanceof Error ? cause : new Error(String(cause)));
       }
     });
+
+    if (socket instanceof WebSocket) {
+      socket.on("unexpected-response", (_req, res) => {
+        let body = "";
+        res.on("data", (chunk: Buffer | string) => {
+          body += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        });
+        res.on("end", () => {
+          finishError(new Error(parseUnexpectedResponseError(res.statusCode, body)));
+          socket.terminate();
+        });
+      });
+    }
 
     socket.on("message", (data, isBinary) => {
       if (isBinary) return;
@@ -408,6 +477,7 @@ export class RealtimeWsTransport implements LiveTransport {
         const sessionId = typeof sessionObj?.id === "string"
           ? sessionObj.id
           : this.#options.sessionId;
+        this.#pendingSessionUpdate = undefined;
         onReady();
         if (!this.#sessionStarted) {
           this.#sessionStarted = true;
@@ -544,17 +614,39 @@ export class RealtimeWsTransport implements LiveTransport {
       case "error": {
         const errorObj = isObject(parsed.error) ? parsed.error : undefined;
         const code = typeof errorObj?.code === "string" ? errorObj.code : "";
+        const param = typeof errorObj?.param === "string" ? errorObj.param : "";
         const message = typeof errorObj?.message === "string"
           ? errorObj.message
           : typeof parsed.message === "string"
             ? parsed.message
             : "Realtime voice error";
-        if (NON_FATAL_ERROR_CODES.has(code)) {
-          // Non-fatal OpenRouter/provider option notice; leave session open.
+        if (this.#state === "connecting") {
+          if (
+            (code === "unpriced_option" || code === "unsupported_option") &&
+            this.#pendingSessionUpdate &&
+            this.#sessionUpdateRetries < MAX_SESSION_UPDATE_RETRIES &&
+            stripRejectedSessionOption(this.#pendingSessionUpdate, param || message)
+          ) {
+            this.#sessionUpdateRetries += 1;
+            try {
+              this.#socket?.send(JSON.stringify(this.#pendingSessionUpdate));
+              return;
+            } catch (cause) {
+              onConnectError(
+                cause instanceof Error ? cause : new Error(String(cause)),
+              );
+              return;
+            }
+          }
+          if (code === "session_option_ignored") {
+            // The rest of session.update was still applied.
+            return;
+          }
+          onConnectError(new Error(code ? `${code}: ${message}` : message));
           return;
         }
-        if (this.#state === "connecting") {
-          onConnectError(new Error(code ? `${code}: ${message}` : message));
+        if (NON_FATAL_ERROR_CODES.has(code)) {
+          // Non-fatal OpenRouter/provider option notice; leave session open.
           return;
         }
         this.#reportFailure(code ? `${code}: ${message}` : message);

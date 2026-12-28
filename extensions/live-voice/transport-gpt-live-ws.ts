@@ -250,6 +250,27 @@ export class GptLiveWsTransport implements LiveTransport {
       }
     });
 
+    if (socket instanceof WebSocket) {
+      socket.on("unexpected-response", (_req, res) => {
+        let body = "";
+        res.on("data", (chunk: Buffer | string) => {
+          body += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        });
+        res.on("end", () => {
+          const status = res.statusCode ? ` (${res.statusCode})` : "";
+          const detail = body.trim().replaceAll(/\s+/g, " ").slice(0, 300);
+          finishError(
+            new Error(
+              detail
+                ? `GPT-Live connection rejected${status}: ${detail}`
+                : `GPT-Live connection rejected${status}`,
+            ),
+          );
+          socket.terminate();
+        });
+      });
+    }
+
     socket.on("message", (data, isBinary) => {
       if (isBinary) return;
       const raw = typeof data === "string"
