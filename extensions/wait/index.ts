@@ -156,7 +156,7 @@ function completeWaitArguments(prefix: string): ArgumentCompletion[] | null {
     { value: "resume", label: "resume", description: "Resume the paused countdown" },
     { value: "cancel", label: "cancel", description: "Cancel the queued message" },
     { value: "status", label: "status", description: "Show the queued message and remaining time" },
-    ...["30s", "1m", "5m", "15m", "1h"].map((duration) => ({
+    ...["30s", "1m", "5m", "15m", "1h", "1d"].map((duration) => ({
       value: `${duration} `,
       label: `${duration} <prompt>`,
       description: `Send a message after ${duration}`,
