@@ -266,6 +266,14 @@ export function buildSandboxRuntimeConfig(
     childEnv.AGENT_BROKER_ENABLED = "0";
     // Requirement 3: suppress background git gc trying to rewrite read-only packed-refs.
     childEnv = appendGitConfigEnv(childEnv, "gc.auto", "0");
+  } else if (
+    platform === "darwin" &&
+    !childEnv.SSL_CERT_FILE &&
+    existsSync("/etc/ssl/cert.pem")
+  ) {
+    // Let Go TLS clients (gh, bl) verify certificates in userspace against Apple's
+    // system CA bundle without opening com.apple.trustd.agent.
+    childEnv.SSL_CERT_FILE = "/etc/ssl/cert.pem";
   }
 
   const finalEnv: Record<string, string> = {};

@@ -191,7 +191,7 @@ describe("buildSandboxRuntimeConfig", () => {
     expect(built.env.DEEPSEEK_API_KEY).toBeUndefined();
   });
 
-  test("builds dev config in library mode with com.apple.TrustEvaluationAgent", () => {
+  test("builds dev config in library mode with TrustEvaluationAgent and macOS SSL_CERT_FILE", () => {
     const built = buildSandboxRuntimeConfig({
       profile: "dev",
       workspace: "/Users/test/dev/me/app",
@@ -204,6 +204,8 @@ describe("buildSandboxRuntimeConfig", () => {
 
     expect((built.srtConfig.network as unknown as Record<string, unknown>).allowedDomains).toBeUndefined();
     expect(built.srtConfig.network.allowMachLookup).toContain("com.apple.TrustEvaluationAgent");
+    expect(built.srtConfig.network.allowMachLookup).not.toContain("com.apple.trustd.agent");
+    expect(built.env.SSL_CERT_FILE).toBe("/etc/ssl/cert.pem");
     expect(built.env.AGENT_BROKER_ENABLED).toBeUndefined();
   });
 

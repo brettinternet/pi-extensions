@@ -767,6 +767,17 @@ export async function runSandboxProbeSuite(options: {
             passed: devGh.status === 0 && devGh.stdout.length > 0,
             detail: `exit=${devGh.status} (token_len=${devGh.stdout.length})`,
           });
+
+          if (includeNetwork) {
+            const devGhApi = await runInSandbox("gh api rate_limit --jq .rate.limit");
+            rows.push({
+              id: "dev-gh-api",
+              category: "allowed",
+              label: "gh api TLS verification (SSL_CERT_FILE) in dev",
+              passed: devGhApi.status === 0 && /^\d+$/.test(devGhApi.stdout),
+              detail: summarize(devGhApi),
+            });
+          }
         }
       }
 
