@@ -23,6 +23,7 @@ import {
   LiveSession,
   MAX_TYPED_NOTE_CHARS,
   type LiveSessionCallbacks,
+  type LiveSessionOptions,
   type LiveTransport,
   OutputActivityLatch,
 } from "../../extensions/live-voice/controller.ts";
@@ -31,7 +32,7 @@ import type {
   LiveServerEvent,
 } from "../../extensions/live-voice/protocol.ts";
 import { LiveMemory } from "../../extensions/live-voice/live-memory.ts";
-import { findModelProfile, type LiveTarget } from "../../extensions/live-voice/providers.ts";
+import { findModelProfile } from "../../extensions/live-voice/providers.ts";
 import type { LiveTransportOptions } from "../../extensions/live-voice/transport.ts";
 
 class EventBus {
@@ -193,7 +194,7 @@ function delegation(id: string, text: string): LiveServerEvent {
 function createHarness(
   connectPromise?: Promise<void> | Promise<void>[],
   now: () => number = Date.now,
-  options: { memory?: LiveMemory; onDisconnected?: () => void; target?: LiveTarget } = {},
+  options: Pick<LiveSessionOptions, "memory" | "transcript" | "target"> & { onDisconnected?: () => void } = {},
 ): Harness {
   const bus = new EventBus();
   const phases: string[] = [];
@@ -250,6 +251,7 @@ function createHarness(
     context,
     callbacks,
     memory: options.memory,
+    transcript: options.transcript,
     target: options.target,
     createTransport: (options) => {
       transport = new FakeTransport(
@@ -1355,6 +1357,40 @@ test("Codex restores branch memory silently, without executing a replay before f
   assert.deepEqual(second.sentToAgent, []);
   assert.deepEqual(transport.sent, []);
   await second.session.stop();
+});
+
+test("a Codex transcript opt-in follows neither other providers nor a later opt-out", async () => {
+  const memory = new LiveMemory();
+  memory.bind({ getSessionId: () => "session" });
+  memory.set(false); // save speech without sharing Pi history
+  memory.saveTranscript = true;
+  const saved: string[] = [];
+  const transcript = { pending: 0, record(_role: string, text: string) { saved.push(text); } };
+  for (const [provider, model] of [
+    ["openrouter", "openai/gpt-realtime-2.1"],
+    ["google", "gemini-live-1"],
+    ["openai", "gpt-realtime-2.1"],
+    ["xai", "grok-voice-latest"],
+  ] as const) {
+    const other = createHarness(undefined, Date.now, {
+      memory, transcript,
+      target: { provider, model, voice: "test", profile: findModelProfile(provider, model) },
+    });
+    await other.session.start();
+    assert.equal(other.session.transcript, undefined);
+    other.transport().speak("Other provider");
+    other.transport().emit({ type: "turn.done", turn: { role: "assistant", transcript: "Other answer" } });
+    await other.session.stop();
+  }
+  for (const save of [true, false]) {
+    memory.saveTranscript = save;
+    const codex = createHarness(undefined, Date.now, { memory, transcript });
+    await codex.session.start();
+    assert.doesNotMatch(codex.transport().options.instructions, /Branch context/);
+    codex.transport().speak(save ? "Saved" : "Not saved");
+    await codex.session.stop();
+  }
+  assert.deepEqual(saved, ["Saved"]);
 });
 
 test("WebSocket targets never inherit Codex chat or spoken context, even with the same memory object", async () => {

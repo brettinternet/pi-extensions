@@ -1,8 +1,9 @@
-// Session-scoped, opt-in. Never read session files or write a transcript.
+// Opt-in voice seed. Use only Pi's projected history, never raw session files.
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const MAX_HISTORY = 12_000;
 type Line = { from: string; text: string };
+type SpokenLine = { timestamp: number; line: Line };
 type Source = Pick<ExtensionContext["sessionManager"], "getSessionId" | "buildSessionProjection">;
 
 // Keep both ends of long answers (often a conclusion after a long explanation).
@@ -28,14 +29,19 @@ function textOnly(content: unknown): string {
 
 // The projection applies branch selection, compaction and context edits (including
 // deletions). Never fall back to raw entries or arbitrary extension payloads.
-function projected(sm: Source): { checkpoint: Line[]; recent: Line[] } {
+function projected(sm: Source): { checkpoint: Line[]; recent: Line[]; spoken: SpokenLine[] } {
   const recent: Line[] = [];
-  if (typeof sm.buildSessionProjection !== "function") return { checkpoint: [], recent };
+  const spoken: SpokenLine[] = [];
+  if (typeof sm.buildSessionProjection !== "function") return { checkpoint: [], recent, spoken };
   let compaction = "", branch = "";
   for (const m of sm.buildSessionProjection().messages) {
     if (m.role === "compactionSummary") compaction = excerpt(m.summary, 1700);
     else if (m.role === "branchSummary") branch = excerpt(m.summary, 850);
-    else {
+    else if ((m.role === "user" || m.role === "assistant") && "liveVoice" in m && m.liveVoice === true) {
+      const line = spokenLine(m.role, textOnly(m.content));
+      if (line) spoken.push({ timestamp: m.timestamp, line });
+      if (spoken.length > 40) spoken.shift();
+    } else {
       let from: string, text: string;
       if (m.role === "user") {
         from = "Pi user";
@@ -57,7 +63,13 @@ function projected(sm: Source): { checkpoint: Line[]; recent: Line[] } {
     { from: "Pi summary", text: compaction },
     { from: "Branch summary", text: branch },
   ];
-  return { checkpoint: checkpoint.filter((row) => row.text), recent };
+  return { checkpoint: checkpoint.filter((row) => row.text), recent, spoken };
+}
+
+function spokenLine(role: "user" | "assistant", value: string): Line | undefined {
+  const text = excerpt(value, 800);
+  if (!text || /^(approve|deny)[.!?]*$/i.test(text)) return;
+  return { from: role === "user" ? "Voice user" : "Voice reply", text };
 }
 
 // Reserve space for each source first. Reallocate unused space to older turns.
@@ -87,7 +99,8 @@ export class LiveMemory {
   #id?: string;
   #enabled?: boolean;
   #note = "";
-  #spoken: Line[] = [];
+  #spoken: SpokenLine[] = [];
+  saveTranscript?: boolean;
 
   get enabled() { return this.#enabled; }
   get note() { return this.#note; }
@@ -97,12 +110,13 @@ export class LiveMemory {
     this.#note = "";
   }
 
-  bind(sm: Source) {
+  bind(sm: Pick<Source, "getSessionId">) {
     const id = sm.getSessionId();
     if (this.#id === id) return;
     this.clear();
     this.#id = id;
     this.#enabled = undefined;
+    this.saveTranscript = undefined;
   }
 
   set(enabled: boolean) {
@@ -116,22 +130,30 @@ export class LiveMemory {
 
   remember(role: "user" | "assistant", value: string) {
     if (!this.#enabled) return;
-    const text = excerpt(value, 800);
-    if (!text || /^(approve|deny)[.!?]*$/i.test(text)) return;
-    this.#spoken.push({ from: role === "user" ? "Voice user" : "Voice reply", text });
+    const line = spokenLine(role, value);
+    if (!line) return;
+    this.#spoken.push({ timestamp: Date.now(), line });
     if (this.#spoken.length > 40) this.#spoken.shift();
+    // Keep a pending turn available on reconnect, but as soon as it is
+    // committed only the projection may supply it (including edits/removal).
+    return () => { this.#spoken = this.#spoken.filter((row) => row.line !== line); };
   }
 
   rows(sm: Source, updates: string[] = [], preview = false): Line[] {
     this.bind(sm);
     const include = preview || this.enabled;
-    const history = include ? projected(sm) : { checkpoint: [], recent: [] };
+    const history = include ? projected(sm) : { checkpoint: [], recent: [], spoken: [] };
+    // Saving can be toggled between calls. A full cache from an earlier
+    // memory-only call must not displace newer persisted speech.
+    const spoken = include ? [...this.#spoken, ...history.spoken]
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .slice(-40).map(({ line }) => line) : [];
     const pending = updates.map((value) => ({ from: "Unheard update", text: excerpt(value, 1100) }))
       .filter((row) => row.text);
     return pack([
       [include && this.#note ? [{ from: "Pinned note", text: this.#note }] : [], 1500],
       [history.checkpoint, 1900], [history.recent, 3000],
-      [include ? this.#spoken : [], 2800], [pending, 2500],
+      [spoken, 2800], [pending, 2500],
     ]);
   }
 

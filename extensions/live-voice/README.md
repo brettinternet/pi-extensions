@@ -31,7 +31,8 @@ On OpenRouter, any voice-capable realtime model works directly (for example `ope
 /live <model> [voice]               start with a model (e.g. openai/gpt-live-1.2 marin)
 /live use <provider|model> [voice]  save default in ~/.pi/agent/live-voice.json
 /live models                        list configured providers and OpenRouter realtime models
-/live-memory [preview|on|off|note|forget]  inspect or change Codex voice memory
+/live-memory [preview|on|off|note|forget]  share recent Pi context with Codex voice
+/live-transcript [status|on|off]           save Codex voice turns in Pi chat
 /live-relay [start|stop|status]     share this machine's audio over SSH
 ```
 
@@ -52,15 +53,23 @@ Requests made while one is running are queued, with status updates and cancellat
 
 Only one Pi session owns the microphone at a time. Starting voice in another session asks to move it, then pauses the first; it keeps its transcript and drafts, and its work keeps running. Resuming keeps voice quiet until you speak. Pending work updates are separate from the history setting below.
 
-## Codex voice memory
+## Codex voice and Pi chat
 
-When `/live` selects `openai-codex` (or you run `/live codex`), the first call asks whether to share context. You can keep it off, preview the excerpts, or opt in. Esc cancels before connecting. This setting never forwards the branch to another voice provider.
+On the first `/live codex` call (or when `/live` selects `openai-codex`), choose **Neither** (default), either direction, or **Both**. You can preview the Pi excerpts first. Esc cancels before connecting. These options don't apply to other voice providers.
+
+**Voice → Pi.** With `/live-transcript on`, each nonblank finalized utterance becomes a native user or assistant message. Press Esc and continue by typing, or resume the session later. Pi gets the full transcript text, not a summary, audio, partial captions or staged notes. `--live-transcript-limit` only affects the editor. Normal compaction still applies, and `--no-session` remains temporary.
+
+- Saved speech can include sensitive text and is visible to models, extensions and exports like any other chat. `/live-transcript off` stops saving future calls; it doesn't delete existing turns or disable normal task delegation.
+- Saving doesn't submit prompts or start work. During a coding run, speech waits in memory until Pi delivers a new user prompt or the run settles. Esc doesn't discard buffered turns; wait for them to appear in chat before quitting. End the call before navigating the session tree.
+- Native saving uses a Pi 1.10–1.12 compatibility adapter. The public extension API can't silently append native turns. On opt-in, the adapter wraps `AgentSession.getContextUsage` for one synchronous call to identify the session, restores it, and uses Pi's session manager, context refresh and internal UI events. If unavailable, use `/live-transcript off` to continue without saving.
+
+**Pi → voice.** This direction is independent of saving.
 
 - `/live-memory` previews the current selection without starting a call or changing your choice. It’s a snapshot: each connection uses the latest active branch.
 - `/live-memory on` shares recent Pi conversation text, available compaction and branch summaries, and recent spoken turns with Codex voice. `/live-memory note` pins up to 700 characters. Submit a blank note to clear it.
 - `/live-memory forget` clears the pin and spoken cache but leaves Pi history enabled if you opted in. `/live-memory off` clears both and disables history sharing. Neither command edits Pi chat or retracts previously sent text.
 
-Use these commands outside a call. A maximum of 24 recent chat messages and 40 completed voice turns compete with summaries, your note and unheard updates for a 12,000-character JSON budget. The preview excludes direct tool output, thinking and images, but chat text and summaries may still contain sensitive information. Review before sharing. Memory lives in the running extension: ending a call with Esc retains it; switching sessions, navigating the session tree or reloading clears it and resets the choice. Normal Pi chat and task records are unchanged.
+Use these commands outside a call. A maximum of 24 recent chat messages and 40 completed voice turns compete with summaries, your note and unheard updates for a 12,000-character JSON budget. The preview excludes direct tool output, thinking and images, but chat text and summaries may still contain sensitive information. Review before sharing. Ending a call retains both choices, unsaved voice memory and the pin. Switching sessions, navigating the session tree or reloading resets them. Saved voice turns remain part of Pi chat, including after `/live-memory forget`.
 
 **Interrupting and reconnecting.** Saying “stop” alone is not a request to cancel work. To cancel a voice-started foreground task, say “cancel the current task.” For a background activity, explicitly ask to cancel the background job. Codex requires a final user transcript for cancellation and an exact spoken “approve” or “deny” for confirmations. If the connected Codex link drops, the controller normally pauses while active and queued work continues. Press Space with an empty editor to reconnect; there is no automatic retry. Startup failures and disconnects with pending confirmations still end the call. Esc ends the controller and discards requests still in its local queue, not work already sent to Pi.
 

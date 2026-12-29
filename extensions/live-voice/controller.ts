@@ -35,6 +35,7 @@ import {
 } from "./confirmation.ts";
 import type { ImageAttachment } from "./image-attachments.ts";
 import { clip, type LiveMemory, MAX_HISTORY } from "./live-memory.ts";
+import type { LiveTranscript } from "./transcript.ts";
 import { OUTPUT_ACTIVE_LEVEL } from "./media.ts";
 import {
   buildDelegationContextAppend,
@@ -114,6 +115,7 @@ export interface LiveSessionOptions {
   context: ExtensionContext;
   callbacks: LiveSessionCallbacks;
   memory?: LiveMemory;
+  transcript?: Pick<LiveTranscript, "record" | "pending">;
   voice?: string;
   target?: LiveTarget;
   createTransport?: (options: LiveTransportOptions) => LiveTransport;
@@ -231,6 +233,7 @@ export class LiveSession {
   #stopMode: LiveStopMode = "handoff";
   readonly #activities = new ActivityTracker();
   readonly #seenDelegationIds = new Set<string>();
+  readonly #seenTurns = new Set<string>();
   #outputActive = false;
   readonly #outputActivity: OutputActivityLatch;
   #muted = false;
@@ -263,6 +266,7 @@ export class LiveSession {
   #attachmentLoadTail: Promise<void> = Promise.resolve();
   #stopSnapshotDiscovery: (() => void) | undefined;
   readonly #memory: LiveMemory | undefined;
+  readonly transcript: LiveSessionOptions["transcript"];
   readonly #codex: boolean;
   readonly #recentTranscript: Array<{ role: "user" | "assistant"; text: string }> = [];
   #awaitSpeech = true;
@@ -276,6 +280,7 @@ export class LiveSession {
     this.#codex = (options.target?.provider ?? "openai-codex") === "openai-codex";
     this.#memory = this.#codex ? options.memory : undefined;
     this.#memory?.bind(options.context.sessionManager);
+    this.transcript = this.#memory?.saveTranscript ? options.transcript : undefined;
     this.#callbacks = options.callbacks;
     this.#target = options.target;
     this.#voice = options.target?.voice ?? (options.voice?.trim() || "sol");
@@ -350,6 +355,7 @@ export class LiveSession {
   async #connectTransport(): Promise<void> {
     // Resume history goes in the instructions: appended context makes the
     // model speak, often replaying earlier assistant lines.
+    this.#seenTurns.clear();
     this.#inputTranscript = this.#outputTranscript = "";
     this.#inputContinuationDeadline = undefined;
     this.#foregroundCancellationPending = false;
@@ -793,6 +799,11 @@ export class LiveSession {
         break;
       }
       case "turn.done":
+        if (this.#codex && event.turn.id) {
+          const key = event.turn.role + ":" + event.turn.id;
+          if (this.#seenTurns.has(key)) return;
+          this.#seenTurns.add(key);
+        }
         if (event.turn.role === "user") {
           const transcript = event.turn.transcript || this.#inputTranscript;
           if (transcript.trim()) this.#awaitSpeech = false;
@@ -1092,7 +1103,11 @@ export class LiveSession {
   }
 
   #rememberTranscript(role: "user" | "assistant", text: string): void {
-    if (this.#memory) return this.#memory.remember(role, text);
+    if (this.#memory) {
+      const onSaved = this.#memory.remember(role, text);
+      this.transcript?.record(role, text, onSaved);
+      return;
+    }
     const normalized = text.replaceAll("\t", " ").replace(/\s+/g, " ").trim();
     if (!normalized) return;
     this.#recentTranscript.push({ role, text: normalized });

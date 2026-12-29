@@ -41,6 +41,7 @@ test("registers live flags and rejects invalid transcript limits before voice st
   >();
   let command: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
   let memory: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
+  let transcript: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
   const flagValues: Record<string, string | undefined> = {
     [LIVE_TRANSCRIPT_LIMIT_FLAG]: "not-a-number",
   };
@@ -54,6 +55,7 @@ test("registers live flags and rejects invalid transcript limits before voice st
     registerCommand: (name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) => {
       if (name === "live") command = options;
       if (name === "live-memory") memory = options;
+      if (name === "live-transcript") transcript = options;
     },
     registerShortcut: () => {},
     on: () => {},
@@ -67,6 +69,11 @@ test("registers live flags and rejects invalid transcript limits before voice st
     description: "Number of live transcript utterances to retain",
     default: "4",
   });
+  assert.ok(memory);
+  assert.ok(transcript);
+  assert.deepEqual(await transcript.getArgumentCompletions?.("o"), [
+    { value: "on", label: "on" }, { value: "off", label: "off" },
+  ]);
   assert.ok(registeredFlags.has(LIVE_PROVIDER_FLAG));
   assert.ok(registeredFlags.has(LIVE_MODEL_FLAG));
   assert.ok(registeredFlags.has(LIVE_VOICE_FLAG));

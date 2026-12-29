@@ -34,6 +34,20 @@ function transcriptRows(visualizer: LiveVisualizer, width = 80): string[] {
 }
 
 describe("Live visualizer", () => {
+  test("chat mirroring hides committed speech, not drafts, typed references or queued turns", () => {
+    let pending = 1;
+    const visualizer = createVisualizer(4, { pendingTurns: () => pending });
+    visualizer.setUserTranscript("already in chat", true);
+    visualizer.setUserTranscript("typed note", true, true);
+    visualizer.setAgentTranscript("waiting for idle", true);
+    visualizer.setUserTranscript("not final");
+    assert.deepEqual(transcriptRows(visualizer), ["You  typed note", "Agent  waiting for idle", "You  not final"]);
+    assert.match(visualizer.render(100).join(" "), /1 awaiting chat/);
+    pending = 0;
+    assert.deepEqual(transcriptRows(visualizer), ["You  typed note", "You  not final"]);
+    assert.match(visualizer.render(100).join(" "), /saving to chat/);
+  });
+
   test("opens the inherited editor for printable input and keeps it hidden when empty", () => {
     const visualizer = createVisualizer();
 

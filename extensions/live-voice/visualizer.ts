@@ -31,6 +31,7 @@ interface TranscriptUtterance {
   role: TranscriptRole;
   text: string;
   finalized: boolean;
+  typed: boolean;
 }
 
 export interface LiveVisualizerOptions {
@@ -42,6 +43,8 @@ export interface LiveVisualizerOptions {
   onTypedNote?(text: string): void;
   transcriptLimit?: number;
   targetLabel?: string;
+  /** When mirroring to chat, only show turns still waiting to be saved. */
+  pendingTurns?(): number;
 }
 
 export class LiveVisualizer extends CustomEditor {
@@ -133,6 +136,8 @@ export class LiveVisualizer extends CustomEditor {
       role,
       text: normalized,
       finalized,
+      // Staged notes start and finish in one UI update, not via turn.done.
+      typed: role === "user" && finalized && startsNew,
     };
     this.#transcript.push(utterance);
     if (finalized) {
@@ -242,15 +247,19 @@ export class LiveVisualizer extends CustomEditor {
           border,
         )]
       : [];
-    const transcriptRows = this.#transcript.flatMap(({ role, text }) =>
-      this.#renderTranscript(
+    const pending = this.#options.pendingTurns?.();
+    let inChat = pending === undefined ? 0 :
+      this.#transcript.filter((row) => row.finalized && !row.typed).length - pending;
+    const transcriptRows = this.#transcript.flatMap(({ role, text, finalized, typed }) => {
+      if (finalized && !typed && inChat-- > 0) return [];
+      return this.#renderTranscript(
         role === "user" ? "You" : "Agent",
         text,
         innerWidth,
         role === "user" ? "accent" : "success",
         border,
-      )
-    );
+      );
+    });
     const editorRows = this.getText().length > 0 || this.#attachmentCount > 0
       ? super.render(width)
       : [];
@@ -260,7 +269,7 @@ export class LiveVisualizer extends CustomEditor {
       ...attachmentRows,
       ...transcriptRows,
       ...editorRows,
-      this.#renderFooter(width, innerWidth),
+      this.#renderFooter(width, innerWidth, pending),
     ];
   }
 
@@ -297,7 +306,7 @@ export class LiveVisualizer extends CustomEditor {
     );
   }
 
-  #renderFooter(width: number, innerWidth: number): string {
+  #renderFooter(width: number, innerWidth: number, pending?: number): string {
     const spinners = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const staticIcons: Record<LivePhase, string> = {
       connecting: "○",
@@ -327,8 +336,9 @@ export class LiveVisualizer extends CustomEditor {
     const pendingUpdatesLabel = this.#pendingUpdates ? " · updates waiting" : "";
     const targetLabel = this.#options.targetLabel ? ` · ${this.#options.targetLabel}` : "";
     const spaceAction = this.#phase === "paused" ? "resume" : this.#phase === "muted" ? "unmute" : "mute";
-    const fullLabel = ` ${icon} ${this.#phase}${targetLabel}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
-    const mediumLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
+    const chat = pending === undefined ? "" : pending ? ` · ${pending} awaiting chat` : " · saving to chat";
+    const fullLabel = ` ${icon} ${this.#phase}${targetLabel}${chat}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
+    const mediumLabel = ` ${icon} ${this.#phase}${chat}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
     const shortWithTarget = ` ${icon} ${this.#phase}${targetLabel}${pendingUpdatesLabel}${workLabel} `;
     const shortLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} `;
     const label =

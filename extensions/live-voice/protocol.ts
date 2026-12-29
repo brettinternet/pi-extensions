@@ -39,7 +39,7 @@ export type LiveServerEvent =
     }
   | {
       type: "turn.done";
-      turn: { role: "user" | "assistant"; transcript: string };
+      turn: { role: "user" | "assistant"; transcript: string; id?: string };
     }
   | {
       type: "delegation.created";
@@ -102,7 +102,11 @@ function parseTurnDone(payload: UnknownRecord): LiveServerEvent | null {
   if (typeof turn.transcript !== "string") return null;
   return {
     type: "turn.done",
-    turn: { role: turn.role, transcript: turn.transcript },
+    turn: {
+      role: turn.role,
+      transcript: turn.transcript,
+      ...(typeof turn.id === "string" ? { id: turn.id } : {}),
+    },
   };
 }
 

@@ -24,7 +24,8 @@ import {
   loadDroppedImages,
 } from "./image-attachments.ts";
 import { LiveMemory } from "./live-memory.ts";
-import { chooseMemory, memoryCommand } from "./memory-ui.ts";
+import { chooseMemory, memoryCommand, transcriptCommand } from "./memory-ui.ts";
+import { LiveTranscript } from "./transcript.ts";
 import {
   completeLiveArguments,
   fetchOpenRouterRealtimeModels,
@@ -181,7 +182,8 @@ class LiveExtensionRuntime {
   readonly #pi: ExtensionAPI;
   #session: LiveSession | undefined;
   #memory = new LiveMemory();
-  #starting = false;
+  #transcript?: LiveTranscript;
+  #starting?: LiveTarget["provider"];
   #generation = 0;
   #voiceLock: VoiceLock | undefined;
   #context: ExtensionContext | undefined;
@@ -195,19 +197,30 @@ class LiveExtensionRuntime {
     this.#pi = pi;
   }
 
+  beforeTree(context: ExtensionContext) {
+    // Pi switches the active leaf before session_tree listeners run.
+    if (this.#session?.transcript || (this.#starting === "openai-codex" && this.#memory.saveTranscript)) {
+      context.ui.notify("End voice with Esc before changing branches.", "warning");
+      return { cancel: true };
+    }
+  }
+
   async leaveBranch() {
     this.#generation++;
+    this.#transcript?.close();
+    this.#transcript = undefined;
     // A pending chooser/editor must not change the next branch's consent.
     this.#memory = new LiveMemory();
     await this.stop("shutdown");
   }
 
-  async configure(context: ExtensionContext, args: string) {
+  async configure(context: ExtensionContext, args: string, command: "memory" | "transcript") {
     if (this.#session || this.#starting) {
-      context.ui.notify("End voice before changing its memory.", "warning");
+      context.ui.notify(`End voice before changing its ${command} setting.`, "warning");
       return;
     }
-    await memoryCommand(this.#memory, context, args);
+    if (command === "transcript") transcriptCommand(this.#memory, context, args);
+    else await memoryCommand(this.#memory, context, args);
   }
 
   async toggle(
@@ -253,14 +266,18 @@ class LiveExtensionRuntime {
     }
 
     if (this.#starting) return;
-    this.#starting = true;
+    this.#starting = target.provider;
     const generation = this.#generation;
     try {
       if (target.provider === "openai-codex" && !await chooseMemory(this.#memory, context)) return;
       if (generation !== this.#generation) return;
+      if (target.provider === "openai-codex" && this.#memory.saveTranscript && !this.#transcript) {
+        this.#transcript = LiveTranscript.open(context, this.#pi);
+        if (!this.#transcript) return;
+      }
       await this.#start(context, target, parsedTranscriptLimit, generation);
     } finally {
-      this.#starting = false;
+      this.#starting = undefined;
     }
   }
 
@@ -353,6 +370,7 @@ class LiveExtensionRuntime {
         context,
         target,
         memory: target.provider === "openai-codex" ? this.#memory : undefined,
+        transcript: target.provider === "openai-codex" ? this.#transcript : undefined,
         callbacks: {
           onDisconnected: () => {
             if (this.#session !== session) return;
@@ -382,6 +400,7 @@ class LiveExtensionRuntime {
         this.#handleHandoff(request),
       );
       const activeSession = session;
+      const { transcript } = session;
 
       context.ui.setEditorComponent((tui, editorTheme, keybindings) => {
         const visualizer = new LiveVisualizer(
@@ -391,6 +410,7 @@ class LiveExtensionRuntime {
           context.ui.theme,
           {
             transcriptLimit: parsedTranscriptLimit,
+            pendingTurns: transcript ? () => transcript.pending : undefined,
             targetLabel: formatLiveTargetBadge(target),
             onStop: () => void this.stop(),
             onToggleMute: () => activeSession.toggleMute(),
@@ -542,6 +562,7 @@ class LiveExtensionRuntime {
   }
 
   handleAgentSettled(): void {
+    this.#transcript?.flush();
     this.#session?.handleAgentSettled();
   }
 
@@ -609,6 +630,7 @@ class LiveExtensionRuntime {
 
   #finish(session: LiveSession, error?: Error): void {
     if (this.#session !== session) return;
+    this.#transcript?.flush();
     const pendingTypedNote = session.takePendingTypedNote();
     this.#session = undefined;
     this.#reset(error, pendingTypedNote);
@@ -726,8 +748,19 @@ export default function piLiveVoice(pi: ExtensionAPI): void {
         .map((value) => ({ value, label: value }));
       return matches.length ? matches : null;
     },
-    handler: (args, context) => runtime.configure(context, args),
+    handler: (args, context) => runtime.configure(context, args, "memory"),
   });
+  pi.registerCommand("live-transcript", {
+    description: "[status|on|off] — save both sides of Codex voice calls as Pi chat",
+    getArgumentCompletions: (prefix) => {
+      const matches = ["status", "on", "off"]
+        .filter((value) => value.startsWith(prefix.trimStart().toLowerCase()))
+        .map((value) => ({ value, label: value }));
+      return matches.length ? matches : null;
+    },
+    handler: (args, context) => runtime.configure(context, args, "transcript"),
+  });
+  pi.on("session_before_tree", (_event, ctx) => runtime.beforeTree(ctx));
   pi.on("session_tree", () => runtime.leaveBranch());
 
   pi.registerCommand("live", {

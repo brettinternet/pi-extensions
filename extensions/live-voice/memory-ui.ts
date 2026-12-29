@@ -33,19 +33,50 @@ async function preview(memory: LiveMemory, ctx: ExtensionContext) {
 
 export async function chooseMemory(memory: LiveMemory, ctx: ExtensionContext): Promise<boolean> {
   memory.bind(ctx.sessionManager);
-  const share = "Share recent Pi text, summaries and voice turns on each connection";
-  const view = "Preview what would be shared now";
-  const skip = "Keep prior context off";
-  while (memory.enabled === undefined) {
+  const view = "Preview what Pi would share with voice";
+  const options = [
+    { label: "Neither: no voice transcript in Pi or prior context in voice", save: false, share: false },
+    { label: "Share recent Pi context with voice only", save: false, share: true },
+    { label: "Save voice in Pi chat only", save: true, share: false },
+    { label: "Both: save voice in Pi chat and share recent Pi context with voice", save: true, share: true },
+  ].filter(({ save, share }) =>
+    (memory.enabled === undefined || memory.enabled === share) &&
+    (memory.saveTranscript === undefined || memory.saveTranscript === save));
+  while (memory.enabled === undefined || memory.saveTranscript === undefined) {
+    const labels = options.map(({ label }) => label);
+    if (memory.enabled !== false) labels.push(view);
     const choice = await ctx.ui.select(
-      "Share this branch with Codex voice? Until reload or branch change · Esc cancels",
-      [skip, view, share],
+      "Codex voice · Saving adds both sides to Pi chat, model context and exports · Esc cancels",
+      labels,
     );
-    if (choice === view) await preview(memory, ctx);
-    else if (choice === share || choice === skip) memory.set(choice === share);
-    else return false;
+    if (choice === view) {
+      await preview(memory, ctx);
+      continue;
+    }
+    const selected = options.find(({ label }) => label === choice);
+    if (!selected) return false;
+    memory.set(selected.share);
+    memory.saveTranscript = selected.save;
   }
   return true;
+}
+
+export function transcriptCommand(memory: LiveMemory, ctx: ExtensionContext, arg: string): void {
+  if (ctx.mode !== "tui") return ctx.ui.notify("Voice transcripts need the interactive terminal.", "warning");
+  memory.bind(ctx.sessionManager);
+  switch (arg.trim()) {
+    case "on":
+      memory.saveTranscript = true;
+      return ctx.ui.notify("Both sides of future Codex calls will be saved as Pi chat, including model context and exports.", "info");
+    case "off":
+      memory.saveTranscript = false;
+      return ctx.ui.notify("Future Codex calls won't save voice turns. Existing Pi history is unchanged.", "info");
+    case "": case "status": {
+      const status = memory.saveTranscript === undefined ? "ask on first call" : memory.saveTranscript ? "on" : "off";
+      return ctx.ui.notify(`Codex voice → Pi transcript: ${status} for this branch until reload.`, "info");
+    }
+    default: ctx.ui.notify("/live-transcript [status | on | off]", "warning");
+  }
 }
 
 export async function memoryCommand(memory: LiveMemory, ctx: ExtensionContext, arg: string) {
@@ -63,7 +94,7 @@ export async function memoryCommand(memory: LiveMemory, ctx: ExtensionContext, a
     }
     case "forget":
       memory.clear();
-      return ctx.ui.notify("Spoken cache and pin cleared. To also exclude Pi chat use /live-memory off.", "info");
+      return ctx.ui.notify("Spoken cache and pin cleared. Saved voice turns are Pi chat; use /live-memory off to exclude chat.", "info");
     case "note": {
       if (!memory.enabled) return ctx.ui.notify("Enable /live-memory on first.", "warning");
       const note = await ctx.ui.editor("Pin context for Codex voice here (700 characters; blank clears)", memory.note);
