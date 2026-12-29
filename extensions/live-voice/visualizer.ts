@@ -326,7 +326,7 @@ export class LiveVisualizer extends CustomEditor {
     const workLabel = work ? ` · ${work}` : "";
     const pendingUpdatesLabel = this.#pendingUpdates ? " · updates waiting" : "";
     const targetLabel = this.#options.targetLabel ? ` · ${this.#options.targetLabel}` : "";
-    const spaceAction = this.#phase === "paused" ? "resume" : "mute";
+    const spaceAction = this.#phase === "paused" ? "resume" : this.#phase === "muted" ? "unmute" : "mute";
     const fullLabel = ` ${icon} ${this.#phase}${targetLabel}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
     const mediumLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
     const shortWithTarget = ` ${icon} ${this.#phase}${targetLabel}${pendingUpdatesLabel}${workLabel} `;

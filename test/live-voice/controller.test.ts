@@ -30,6 +30,8 @@ import type {
   LiveClientMessage,
   LiveServerEvent,
 } from "../../extensions/live-voice/protocol.ts";
+import { LiveMemory } from "../../extensions/live-voice/live-memory.ts";
+import { findModelProfile, type LiveTarget } from "../../extensions/live-voice/providers.ts";
 import type { LiveTransportOptions } from "../../extensions/live-voice/transport.ts";
 
 class EventBus {
@@ -74,6 +76,10 @@ class FakeTransport implements LiveTransport {
 
   async close(): Promise<void> {
     this.closed = true;
+  }
+
+  speak(transcript: string): void {
+    this.emit({ type: "turn.done", turn: { role: "user", transcript } });
   }
 
   emit(event: LiveServerEvent): void {
@@ -187,6 +193,7 @@ function delegation(id: string, text: string): LiveServerEvent {
 function createHarness(
   connectPromise?: Promise<void> | Promise<void>[],
   now: () => number = Date.now,
+  options: { memory?: LiveMemory; onDisconnected?: () => void; target?: LiveTarget } = {},
 ): Harness {
   const bus = new EventBus();
   const phases: string[] = [];
@@ -211,6 +218,7 @@ function createHarness(
   const context = {
     sessionManager: {
       getSessionId: () => "session",
+      buildSessionProjection: () => ({ messages: [{ role: "user", content: "Branch context" }] }),
       getSessionFile: () => "/session.jsonl",
     },
     modelRegistry: { getProviderAuth: async () => undefined },
@@ -235,11 +243,14 @@ function createHarness(
     onPendingUpdatesChanged: (pending) => pendingUpdates.push(pending),
     onHandoffRequest: async () => ({ accepted: true }),
     onTerminal: (error) => terminal.push(error),
+    onDisconnected: options.onDisconnected,
   };
   const session = new LiveSession({
     pi,
     context,
     callbacks,
+    memory: options.memory,
+    target: options.target,
     createTransport: (options) => {
       transport = new FakeTransport(
         options,
@@ -277,6 +288,7 @@ async function activateVoiceDelegation(
   harness: Harness,
   id = "active-voice-request",
 ): Promise<void> {
+  harness.transport().speak("Run a visible command");
   harness.transport().emit(delegation(id, "Run a visible command"));
   await flush();
   harness.sentToAgent.length = 0;
@@ -286,6 +298,7 @@ test("keeps the voice phase independent while delegated work is active", async (
   const harness = createHarness();
   await harness.session.start();
 
+  harness.transport().speak("Run the checks");
   harness.transport().emit(delegation("delegation-1", "Run the checks"));
   await flush();
   assert.equal(harness.phases.at(-1), "listening");
@@ -303,6 +316,7 @@ test("spoken status requests report active work immediately instead of queueing"
   harness.setIdle(false);
 
   harness.transport().emit(delegation("queued", "Run another check"));
+  harness.transport().speak("What is the status?");
   harness.transport().emit(delegation("status", "[[live:status]]"));
   await flush();
 
@@ -329,6 +343,7 @@ test("spoken status requests report idle state without starting Pi", async () =>
   const harness = createHarness();
   await harness.session.start();
 
+  harness.transport().speak("What is the status?");
   harness.transport().emit(delegation("status", "[[live:status]]"));
   await flush();
 
@@ -344,21 +359,18 @@ test("spoken status requests report idle state without starting Pi", async () =>
 test("a spoken foreground cancellation aborts immediately instead of queueing", async () => {
   const harness = createHarness();
   await harness.session.start();
+  await activateVoiceDelegation(harness);
   harness.setIdle(false);
-
-  harness.transport().emit({
-    type: "turn.done",
-    turn: { role: "user", transcript: "Okay, stop what you're doing." },
-  });
+  harness.transport().speak("Please cancel the current task.");
   assert.equal(harness.aborts(), 1);
 
-  harness.transport().emit(delegation("stop", "Stop the sleep command"));
+  harness.transport().emit(delegation("stop", "[[live:cancel-current]]"));
   await flush();
   assert.equal(harness.sentToAgent.length, 0);
   assert.ok(harness.transport().sent.some((message) =>
     message.type === "delegation.context.append" &&
     message.delegation_item_id === "stop" &&
-    contextText(message).includes("I stopped the current operation")
+    contextText(message).includes("Cancellation requested for the voice task")
   ));
   await harness.session.stop();
 });
@@ -366,7 +378,9 @@ test("a spoken foreground cancellation aborts immediately instead of queueing", 
 test("common foreground cancellation phrases are recognized", () => {
   assert.equal(isForegroundCancellation("Okay, stop the command"), true);
   assert.equal(isForegroundCancellation("Please cancel the current task now"), true);
-  assert.equal(isForegroundCancellation("Abort it"), true);
+  assert.equal(isForegroundCancellation("Abort it"), false);
+  assert.equal(isForegroundCancellation("stop"), false);
+  assert.equal(isForegroundCancellation("stop talking"), false);
   assert.equal(isForegroundCancellation("Stop the background test job"), false);
 });
 
@@ -414,6 +428,7 @@ test("shared text reaches voice immediately without work and accompanies the nex
   assert.match(contextText(sharedImages[0]!), /screenshot\.png/);
   assert.equal(sharedImages[0]?.type === "session.context.append" && sharedImages[0].channel, "commentary");
 
+  harness.transport().speak("Run the checks");
   harness.transport().emit(delegation("with-note", "Run the checks"));
   await flush();
 
@@ -464,6 +479,7 @@ test("typed note survives cancellation controls and confirmation mode", async ()
   const harness = createHarness();
   await harness.session.start();
 
+  harness.transport().speak("Stop");
   harness.transport().emit(delegation("cancel", "[[live:cancel-current]]"));
   await flush();
   assert.equal(harness.sentToAgent.length, 0);
@@ -476,6 +492,7 @@ test("typed note survives cancellation controls and confirmation mode", async ()
   await flush();
   assert.equal(harness.sentToAgent.length, 0);
 
+  harness.transport().speak("Approve.");
   harness.transport().emit(delegation("approval", `[[live:confirmation ${request.requestId} approve]]`));
   await flush();
   harness.transport().emit(delegation("ordinary-after-confirmation", "Use the note"));
@@ -496,6 +513,7 @@ test("typed notes are claimed by the next delegation at event receipt", async ()
   await harness.session.start();
 
   harness.session.stageTypedNote("note A");
+  harness.transport().speak("Use A");
   harness.transport().emit(delegation("request-a", "Use A"));
   harness.session.stageTypedNote("note B");
   harness.transport().emit(delegation("request-b", "Use B"));
@@ -546,6 +564,7 @@ test("queued typed notes survive parking and remain recoverable on stop", async 
   await harness.session.start();
   harness.setIdle(false);
   harness.session.stageTypedNote("handoff note");
+  harness.transport().speak("Run later");
   harness.transport().emit(delegation("queued-note", "Run later"));
   await flush();
 
@@ -566,6 +585,7 @@ test("typed notes are bounded without normalizing their content", async () => {
   assert.equal(shared.every((message) => message.channel === "commentary"), true);
   assert.equal(shared.map(contextText).join(""), `User-shared text (reference only; await spoken instructions):\n\n${note.slice(0, MAX_TYPED_NOTE_CHARS)}`);
   assert.equal(harness.sentToAgent.length, 0);
+  harness.transport().speak("Use the bounded note");
   harness.transport().emit(delegation("bounded-note", "Use the bounded note"));
   await flush();
 
@@ -886,6 +906,7 @@ test("post-connect context send failures remain terminal", async () => {
 test("controller correlates a tool call with its background activity", async () => {
   const harness = createHarness();
   await harness.session.start();
+  harness.transport().speak("Run the checks");
   harness.transport().emit(delegation("delegation-1", "Run the checks"));
   await flush();
   harness.session.handleToolCallStarted("tool-call");
@@ -900,6 +921,7 @@ test("controller correlates a tool call with its background activity", async () 
 test("controller replays a buffered finish after its start", async () => {
   const harness = createHarness();
   await harness.session.start();
+  harness.transport().speak("Run the checks");
   harness.transport().emit(delegation("delegation-1", "Run the checks"));
   await flush();
   harness.session.handleToolCallStarted("tool-call");
@@ -956,6 +978,11 @@ test("controller routes cancellation to the activity provider", async () => {
 
   await harness.session.start();
   await flush();
+  harness.transport().speak("Stop");
+  harness.transport().emit(delegation("unconfirmed", "[[live:cancel-activity workbench job-1]]"));
+  await flush();
+  assert.equal(harness.bus.emitted.some(({ name }) => name === BACKGROUND_ACTIVITY_CANCEL_EVENT), false);
+  harness.transport().speak("Cancel the background job");
   harness.transport().emit(delegation("cancel-1", "[[live:cancel-activity workbench job-1]]"));
   await flush();
 
@@ -1005,6 +1032,10 @@ test("voice confirmation resolves once without starting a coding turn", async ()
   harness.transport().emit(delegation("confirmation-1", `[[live:confirmation ${request.requestId} approve]]`));
   harness.transport().emit(delegation("confirmation-2", `[[live:confirmation ${request.requestId} approve]]`));
   await flush();
+  assert.equal(harness.bus.emitted.some(({ name }) =>
+    name === `${CONFIRMATION_RESOLVED_PREFIX}${request.requestId}`
+  ), false);
+  harness.transport().speak("Approve.");
   const resolutions = harness.bus.emitted.filter(({ name }) =>
     name === `${CONFIRMATION_RESOLVED_PREFIX}${request.requestId}`
   );
@@ -1047,7 +1078,7 @@ test("an exact finalized voice transcript resolves one confirmation", async () =
   await harness.session.stop();
 });
 
-test("an exact one-word delegation resolves when the server omits turn.done", async () => {
+test("an exact one-word delegation cannot approve when the server omits turn.done", async () => {
   const harness = createHarness();
   await harness.session.start();
   await activateVoiceDelegation(harness);
@@ -1061,7 +1092,8 @@ test("an exact one-word delegation resolves when the server omits turn.done", as
   const resolution = harness.bus.emitted.find(({ name }) =>
     name === `${CONFIRMATION_RESOLVED_PREFIX}${request.requestId}`
   );
-  assert.equal((resolution!.value as { decision: string }).decision, "approved");
+  assert.equal(resolution, undefined);
+  assert.equal(harness.session.handoffBlockers().length, 1);
   assert.equal(harness.sentToAgent.length, 0);
   await harness.session.stop();
 });
@@ -1085,6 +1117,11 @@ test("reverse-order transcript duplication cannot approve the next confirmation"
 
   harness.transport().emit({ type: "input_transcript.added", item: { text: "Approve." } });
   harness.transport().emit(delegation("second-approval", "Approve."));
+  await flush();
+  assert.equal(harness.bus.emitted.filter(({ name }) =>
+    name.startsWith(CONFIRMATION_RESOLVED_PREFIX)
+  ).length, 1);
+  harness.transport().speak("Approve.");
   await flush();
   assert.equal(harness.bus.emitted.filter(({ name }) =>
     name.startsWith(CONFIRMATION_RESOLVED_PREFIX)
@@ -1221,6 +1258,7 @@ test("voice denial and ambiguous confirmation controls never approve", async () 
   const ambiguous = confirmationRequest("request-ambiguous");
   harness.session.handleConfirmationRequested(denied);
   harness.session.handleConfirmationRequested(ambiguous);
+  harness.transport().speak("Deny.");
   harness.transport().emit(delegation("denial", `[[live:confirmation ${denied.requestId} deny]]`));
   harness.transport().emit(delegation("ambiguous", `[[live:confirmation ${ambiguous.requestId} maybe]]`));
   await flush();
@@ -1268,6 +1306,7 @@ test("teardown discards pending discovery and cancellation results", async () =>
     resumed: true,
   }));
   await flush();
+  harness.transport().speak("Cancel the background job");
   harness.transport().emit(delegation("cancel-1", "[[live:cancel-activity workbench job-1]]"));
   await flush();
 
@@ -1292,4 +1331,111 @@ test("teardown discards pending discovery and cancellation results", async () =>
   assert.equal(harness.transport().sent.length, beforeStop + 1);
   assert.equal(harness.transport().sent.at(-1)?.type, "session.close");
   assert.equal(harness.terminal.length, 1);
+});
+
+test("Codex restores branch memory silently, without executing a replay before fresh speech", async () => {
+  const memory = new LiveMemory();
+  const first = createHarness(undefined, Date.now, { memory });
+  memory.set(true);
+  await first.session.start();
+  assert.match(first.transport().options.instructions, /Branch context/);
+  for (let i = 0; i < 16; i++) first.transport().speak(`Decision ${i}`);
+  first.transport().emit({ type: "input_transcript.added", item: { text: "unfinished" } });
+  await first.session.stop();
+
+  const second = createHarness(undefined, Date.now, { memory });
+  await second.session.start();
+  const transport = second.transport();
+  assert.match(transport.options.instructions, /Decision 0.*Decision 15/);
+  assert.doesNotMatch(transport.options.instructions, /unfinished/);
+  transport.emit(delegation("early", "old request"));
+  transport.speak("Hello again");
+  transport.emit(delegation("early", "old request"));
+  await flush();
+  assert.deepEqual(second.sentToAgent, []);
+  assert.deepEqual(transport.sent, []);
+  await second.session.stop();
+});
+
+test("WebSocket targets never inherit Codex chat or spoken context, even with the same memory object", async () => {
+  const memory = new LiveMemory();
+  const first = createHarness(undefined, Date.now, { memory });
+  memory.set(true);
+  await first.session.start();
+  first.transport().speak("Remember the juniper tree");
+  await first.session.stop();
+
+  const model = "openai/gpt-realtime-2.1";
+  const other = createHarness(undefined, Date.now, {
+    memory,
+    target: { provider: "openrouter", model, voice: "marin", profile: findModelProfile("openrouter", model) },
+  });
+  await other.session.start();
+  assert.doesNotMatch(other.transport().options.instructions, /Branch context|juniper tree/);
+  other.transport().emit(delegation("request", "Check the fixture"));
+  await flush();
+  assert.equal(other.sentToAgent.length, 1);
+  other.session.handleConfirmationRequested(confirmationRequest());
+  other.transport().emit(delegation("answer", "Deny."));
+  await flush();
+  assert.deepEqual(other.session.handoffBlockers(), []);
+  await other.session.stop();
+});
+
+test("an interruption or generated cancel control cannot abort work or consume the next request", async () => {
+  const h = createHarness();
+  await h.session.start();
+  h.setIdle(false);
+  h.transport().speak("Cancel the task."); // Busy before this voice session owned a task.
+  assert.equal(h.aborts(), 0);
+  h.setIdle(true);
+  await activateVoiceDelegation(h);
+  h.setIdle(false);
+  h.transport().speak("Stop!");
+  h.transport().emit(delegation("control", "[[live:cancel-current]]"));
+  await flush();
+  assert.equal(h.aborts(), 0);
+  h.transport().speak("Cancel the current task");
+  h.transport().speak("Check another fixture");
+  h.transport().emit(delegation("next", "Check another fixture"));
+  await flush();
+  assert.equal(h.aborts(), 1);
+  assert.equal(h.sentToAgent.length, 0);
+  h.setIdle(true);
+  h.session.handleAgentSettled();
+  await flush();
+  assert.equal(h.sentToAgent.length, 1);
+  await h.session.stop();
+});
+
+test("a lost Codex link parks the queue, waits for manual resume and ignores the old link", async () => {
+  let disconnects = 0;
+  const h = createHarness(undefined, Date.now, { onDisconnected: () => disconnects++ });
+  await h.session.start();
+  await activateVoiceDelegation(h);
+  h.setIdle(false);
+  const old = h.transport();
+  old.emit(delegation("second", "Next request"));
+  await flush();
+  old.emit({ type: "error", message: "disconnected" });
+  await flush();
+  assert.equal(h.session.isPaused(), true);
+  assert.equal(old.closed, true);
+  assert.equal(disconnects, 1);
+  assert.equal(h.aborts(), 0);
+  h.setIdle(true);
+  h.session.handleAgentSettled();
+  await flush();
+  assert.equal(h.sentToAgent.length, 1);
+  assert.equal(h.transport(), old);
+  await h.session.resume();
+  h.setIdle(false);
+  old.speak("Cancel the task");
+  old.emit({ type: "error", message: "late" });
+  await flush();
+  assert.equal(h.aborts(), 0);
+  assert.equal(disconnects, 1);
+  assert.equal(h.session.isPaused(), false);
+  assert.match(h.transport().options.instructions, /Agent Final Message/);
+  await h.session.stop();
 });

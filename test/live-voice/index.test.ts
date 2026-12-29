@@ -40,6 +40,7 @@ test("registers live flags and rejects invalid transcript limits before voice st
     Parameters<ExtensionAPI["registerFlag"]>[1]
   >();
   let command: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
+  let memory: Parameters<ExtensionAPI["registerCommand"]>[1] | undefined;
   const flagValues: Record<string, string | undefined> = {
     [LIVE_TRANSCRIPT_LIMIT_FLAG]: "not-a-number",
   };
@@ -52,6 +53,7 @@ test("registers live flags and rejects invalid transcript limits before voice st
     getFlag: (name: string) => flagValues[name],
     registerCommand: (name: string, options: Parameters<ExtensionAPI["registerCommand"]>[1]) => {
       if (name === "live") command = options;
+      if (name === "live-memory") memory = options;
     },
     registerShortcut: () => {},
     on: () => {},
