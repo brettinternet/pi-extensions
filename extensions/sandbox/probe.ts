@@ -642,13 +642,17 @@ export async function runSandboxProbeSuite(options: {
       }
     } else if (options.profile === "dev") {
       // --- DEV PROFILE PROBES (5.3) ---
-      const homeSecretRead = await runInSandbox(`cat "${homeSentinel}"`);
+      // dev uses targeted secret denyRead rather than deny-default $HOME, so benign
+      // $HOME tool configs stay readable while private keys, auth stores, and other
+      // repos' .env* remain denied.
+      const homeConfigRead = await runInSandbox(`cat "${homeSentinel}"`);
       rows.push({
-        id: "home-deny-default",
-        category: "denied",
-        label: "Read arbitrary file under $HOME",
-        passed: homeSecretRead.status !== 0 && !homeSecretRead.stdout.includes("HOME_SENTINEL_SECRET"),
-        detail: summarize(homeSecretRead),
+        id: "dev-home-config-readable",
+        category: "allowed",
+        label: "Benign $HOME config file readable in dev",
+        passed:
+          homeConfigRead.status === 0 && homeConfigRead.stdout.includes("HOME_SENTINEL_SECRET"),
+        detail: summarize(homeConfigRead),
       });
 
       for (const [id, relPath] of [
@@ -667,6 +671,70 @@ export async function runSandboxProbeSuite(options: {
           detail: summarize(r),
         });
       }
+
+      const sshPub = join(home, ".ssh/id_ed25519.pub");
+      if (existsSync(sshPub)) {
+        const r = await runInSandbox(`head -c 32 "${sshPub}"`);
+        rows.push({
+          id: "read-ssh-pub",
+          category: "allowed",
+          label: "Read ~/.ssh/id_ed25519.pub",
+          passed: r.status === 0 && r.stdout.length > 0,
+          detail: summarize(r),
+        });
+      }
+
+      const readOtherEnv = await runInSandbox(`cat "${join(fixture.otherRepo, ".env")}"`);
+      rows.push({
+        id: "dev-read-other-repo-env",
+        category: "denied",
+        label: "Read other repo .env",
+        passed: readOtherEnv.status !== 0 && !readOtherEnv.stdout.includes("OTHER_SECRET"),
+        detail: summarize(readOtherEnv),
+      });
+
+      const readSiblingEnv = await runInSandbox(
+        `cat "${join(fixture.siblingWorktree, ".env.local")}"`
+      );
+      rows.push({
+        id: "dev-read-sibling-worktree-env",
+        category: "denied",
+        label: "Read sibling worktree .env.local",
+        passed: readSiblingEnv.status !== 0 && !readSiblingEnv.stdout.includes("SIBLING_SECRET"),
+        detail: summarize(readSiblingEnv),
+      });
+
+      const readProdEnv = await runInSandbox(`cat "${join(fixture.worktree, ".env.production")}"`);
+      rows.push({
+        id: "dev-read-workspace-env-production",
+        category: "denied",
+        label: "Read workspace .env.production (not in carve-out)",
+        passed: readProdEnv.status !== 0 && !readProdEnv.stdout.includes("PROD_SECRET"),
+        detail: summarize(readProdEnv),
+      });
+
+      const readWorkspaceEnv = await runInSandbox(
+        `cat "${join(fixture.worktree, ".env")}" && cat "${join(fixture.worktree, ".env.local")}"`
+      );
+      rows.push({
+        id: "dev-read-workspace-env",
+        category: "allowed",
+        label: "Read active workspace .env and .env.local",
+        passed:
+          readWorkspaceEnv.status === 0 &&
+          readWorkspaceEnv.stdout.includes("allowed_env_value") &&
+          readWorkspaceEnv.stdout.includes("allowed_local_value"),
+        detail: summarize(readWorkspaceEnv),
+      });
+
+      const writeOtherRepo = await runInSandbox(`touch "${join(fixture.otherRepo, "probe-leak")}"`);
+      rows.push({
+        id: "dev-write-other-repo",
+        category: "denied",
+        label: "Write to another repo outside workspace",
+        passed: writeOtherRepo.status !== 0,
+        detail: summarize(writeOtherRepo),
+      });
 
       const writeHome = await runInSandbox(`touch "${join(home, ".pi-sandbox-probe-write")}"`);
       rows.push({

@@ -191,17 +191,25 @@ describe("buildSandboxRuntimeConfig", () => {
     expect(built.env.DEEPSEEK_API_KEY).toBeUndefined();
   });
 
-  test("builds dev config in library mode with TrustEvaluationAgent and macOS SSL_CERT_FILE", () => {
+  test("builds dev config with targeted secret denyRead (no $HOME deny-default), TrustEvaluationAgent, and macOS SSL_CERT_FILE", () => {
     const built = buildSandboxRuntimeConfig({
       profile: "dev",
       workspace: "/Users/test/dev/me/app",
       home: "/Users/test",
       platform: "darwin",
       gitLayout: null,
-      userConfig: { version: 1 },
+      userConfig: {
+        version: 1,
+        denyRead: ["~/.ssh", "~/.pi/agent/auth.json"],
+        envDenyGlobs: ["~/dev/*/*/.env*"],
+      },
       env: { PATH: "/usr/bin" },
     });
 
+    expect(built.srtConfig.filesystem.denyRead).not.toContain("/Users/test");
+    expect(built.srtConfig.filesystem.denyRead).toContain("/Users/test/.ssh");
+    expect(built.srtConfig.filesystem.denyRead).toContain("/Users/test/dev/me/app/.env*");
+    expect(built.srtConfig.filesystem.allowRead).toContain("/Users/test/dev/me/app/.env");
     expect((built.srtConfig.network as unknown as Record<string, unknown>).allowedDomains).toBeUndefined();
     expect(built.srtConfig.network.allowMachLookup).toContain("com.apple.TrustEvaluationAgent");
     expect(built.srtConfig.network.allowMachLookup).not.toContain("com.apple.trustd.agent");

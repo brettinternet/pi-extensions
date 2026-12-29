@@ -124,7 +124,10 @@ export function buildSandboxRuntimeConfig(
   const profileConfig = userConfig.profiles?.[options.profile];
 
   const denyRead = dedupe([
-    home,
+    // Only worker uses deny-default $HOME; dev/ops use targeted secret denyRead +
+    // envDenyGlobs so arbitrary tool configs under $HOME never silently break.
+    ...(options.profile === "worker" ? [home] : []),
+    join(workspace, ".env*"),
     ...expandPathList(userConfig.envDenyGlobs, home),
     ...expandPathList(userConfig.denyRead, home),
     ...expandPathList(options.extraDenyRead, home),
