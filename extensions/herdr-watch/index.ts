@@ -9,6 +9,10 @@ import type { Static } from "typebox";
 import { Value } from "typebox/value";
 
 import {
+  renderHerdrWatchMessage,
+  type HerdrWatchMessageDetails,
+} from "./message.ts";
+import {
   createSocketTransport,
   type HerdrAgentInfo,
   type HerdrEventEnvelope,
@@ -408,11 +412,12 @@ export function registerHerdrWatch(
   const wakeAgent = (watch: ActiveWatch, payload: WatchResultPayload) => {
     if (active !== watch) return;
     teardownWatch(watch);
-    pi.sendMessage(
+    pi.sendMessage<HerdrWatchMessageDetails>(
       {
         content: formatWakeMessage(watch.label, payload),
         customType: "herdr-watch",
         details: {
+          elapsed_ms: now() - watch.startedAt,
           label: watch.label,
           ...payload,
         },
@@ -702,6 +707,8 @@ export function registerHerdrWatch(
       throw error;
     }
   };
+
+  pi.registerMessageRenderer("herdr-watch", renderHerdrWatchMessage);
 
   pi.registerTool({
     description:

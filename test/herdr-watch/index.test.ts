@@ -147,6 +147,7 @@ function createHarness(transport: HerdrTransport, options?: { coalesceMs?: numbe
     registerCommand(name: string, def: any) {
       commands.set(name, def);
     },
+    registerMessageRenderer() {},
     registerTool(def: ToolDefinition) {
       tool = def;
     },

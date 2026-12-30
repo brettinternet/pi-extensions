@@ -24,7 +24,7 @@ export interface WatchWidgetState {
 
 const MIN_FRAME_WIDTH = 24;
 
-function formatElapsed(milliseconds: number): string {
+export function formatElapsed(milliseconds: number): string {
   const seconds = Math.max(0, Math.floor(milliseconds / 1_000));
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
@@ -71,7 +71,7 @@ function bottomBorder(content: string, width: number, theme: Theme): string {
   );
 }
 
-function statusBadge(agent: WatchedAgentSnapshot, theme: Theme): string {
+export function statusBadge(agent: WatchedAgentSnapshot, theme: Theme): string {
   if (!agent.present) {
     return `${theme.fg("error", "✗")} ${theme.fg("error", agent.name)}`;
   }
@@ -91,7 +91,7 @@ function statusBadge(agent: WatchedAgentSnapshot, theme: Theme): string {
   return `${theme.fg("error", "?")} ${theme.fg("text", agent.name)}${suffix}`;
 }
 
-function summaryLine(
+export function summaryLine(
   agents: readonly WatchedAgentSnapshot[],
   theme: Theme
 ): string {
