@@ -17,6 +17,7 @@ herdr_watch({
 
 - If any watched agent already matches when `start` runs, `herdr_watch` returns the match immediately in the tool result without opening a lingering subscription.
 - Otherwise it subscribes directly to Herdr socket events (`pane.agent_status_changed`, `pane.closed`, `pane.exited`, `pane.focused`, `pane.agent_detected`), mounts a compact live status widget, and wakes Pi with a follow-up containing both matched events and every watched agent's snapshot as soon as any unfocused agent transitions or exits. The session shows a one-line summary; expand it for per-agent status.
+- `absent` means the terminal is gone or, on `herdr-core`, that the agent exited and left its terminal at a shell prompt.
 - Calling `action: "start"` replaces any prior active watch for the session. Use `action: "status"` or `action: "cancel"` to inspect or stop it.
 
 ## Command

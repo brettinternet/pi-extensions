@@ -1022,14 +1022,6 @@ describe("pi-herdr-jobs", () => {
           if (args[1] === "pane.split") {
             return JSON.stringify({ pane: "p12", terminal: "t50" });
           }
-          if (args[1] === "tab.new") {
-            return JSON.stringify({
-              pane: "p13",
-              space: "sp1",
-              tab: "tb2",
-              terminal: "t51",
-            });
-          }
           return JSON.stringify({ ok: true });
         },
       }
@@ -1062,7 +1054,10 @@ describe("pi-herdr-jobs", () => {
     expect(appCalls.some((args) => args[1] === "pane.close")).toBe(true);
 
     // placement="tab" targets the originating agent's space rather than the focused space.
+    // It must run in core, not through tab.new: that wraps the command in a shell that
+    // outlives it, so the job would never report its exit.
     appCalls.length = 0;
+    coreCalls.length = 0;
     const tabbed = await withApp.startTerminal!({
       command: "bun dev",
       cwd: "/tmp",
@@ -1071,16 +1066,22 @@ describe("pi-herdr-jobs", () => {
       parent: "t1",
       placement: "tab",
     });
-    expect(tabbed.pane_id).toBe("t51");
+    expect(tabbed.pane_id).toBe("t99");
     expect(tabbed.workspace_id).toBe("sp1");
-    expect(tabbed.tab_id).toBe("tb2");
-    const tabCall = appCalls.find((args) => args[1] === "tab.new");
-    expect(tabCall).toBeDefined();
-    expect(JSON.parse(tabCall![2]!)).toMatchObject({
-      focus: false,
-      folder: "/tmp",
-      name: "dev-tab",
-      space: "sp1",
+    expect(appCalls.some((args) => args[1] === "tab.new")).toBe(false);
+    const tabRun = coreCalls.find((c) => c.method === "terminal.run");
+    expect(tabRun?.params).toMatchObject({
+      cwd: "/tmp",
+      labels: { "herdr.space": "sp1", "herdr.tab": tabbed.tab_id },
+      line: "bun dev",
+      no_parent: true,
+    });
+    await waitFor(() => {
+      const tabRename = appCalls.find((args) => args[1] === "tab.rename");
+      expect(JSON.parse(tabRename![2]!)).toEqual({
+        id: tabbed.tab_id,
+        name: "dev-tab",
+      });
     });
 
     // Sub-agents listed under a parent terminal resolve to that parent's pane and space.
@@ -1101,7 +1102,7 @@ describe("pi-herdr-jobs", () => {
     });
     expect(appCalls.some((args) => args[1] === "pane.focus")).toBe(true);
 
-    // If the originating terminal is not in `herdr-app ls`, fall back to its `herdr.space` label via tab.new.
+    // If the originating terminal is not in `herdr-app ls`, fall back to a tab in its `herdr.space` label.
     const labelOnlyCalls: Array<readonly string[]> = [];
     const withLabelFallback = createJobTransport(
       { HC_TERMINAL_ID: "t_unlisted", HC_TERMINAL_SOCKET: socketPath },
@@ -1109,14 +1110,6 @@ describe("pi-herdr-jobs", () => {
         runHerdrApp: async (args) => {
           labelOnlyCalls.push(args);
           if (args[0] === "ls") return JSON.stringify({ spaces: [] });
-          if (args[1] === "tab.new") {
-            return JSON.stringify({
-              pane: "p14",
-              space: "sp1",
-              tab: "tb3",
-              terminal: "t52",
-            });
-          }
           return JSON.stringify({ ok: true });
         },
       }
@@ -1129,18 +1122,13 @@ describe("pi-herdr-jobs", () => {
       parent: "t_unlisted",
       placement: "right",
     });
-    expect(labelOpened.pane_id).toBe("t52");
+    expect(labelOpened.pane_id).toBe("t99");
     expect(labelOpened.workspace_id).toBe("sp1");
     expect(labelOnlyCalls.some((args) => args[1] === "terminal.open")).toBe(false);
-    const labelTabCall = labelOnlyCalls.find((args) => args[1] === "tab.new");
-    expect(JSON.parse(labelTabCall![2]!)).toMatchObject({
-      focus: false,
-      folder: "/tmp",
-      name: "label-fallback",
-      space: "sp1",
-    });
+    expect(labelOnlyCalls.some((args) => args[1] === "tab.new")).toBe(false);
 
     // Without herdr-app, explicit placement inherits parent herdr.space/herdr.tab for hc-tui.
+    coreCalls.length = 0;
     const withoutApp = createJobTransport(
       { HC_TERMINAL_ID: "t1", HC_TERMINAL_SOCKET: socketPath },
       { runHerdrApp: async () => null }

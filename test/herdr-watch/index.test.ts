@@ -333,6 +333,26 @@ describe("pi-herdr-watch", () => {
     ]);
   });
 
+  test("retries a failed refresh instead of losing the transition that triggered it", async () => {
+    const transport = new FakeTransport();
+    transport.agents = [makeAgent("bl-1", { agent_status: "working" })];
+    const { messages, runTool } = createHarness(transport);
+    await runTool({ action: "start", names: ["bl-1"] });
+
+    transport.agents = [makeAgent("bl-1", { agent_status: "done" })];
+    vi.spyOn(transport, "listAgents").mockRejectedValueOnce(
+      new Error("Herdr socket request timed out")
+    );
+    transport.emit({
+      data: { pane_id: "w1:p-bl-1" },
+      event: "pane.agent_status_changed",
+    });
+
+    await waitFor(() => {
+      expect(messages).toHaveLength(1);
+    });
+  });
+
   test("cancel and session_shutdown tear down cleanly without waking", async () => {
     const transport = new FakeTransport();
     transport.agents = [makeAgent("bl-1", { agent_status: "working" })];
@@ -554,6 +574,54 @@ describe("pi-herdr-watch", () => {
         pane_id: "t7",
       }),
     ]);
+
+    // An agent opened in a shell leaves its terminal live when it exits. That must wake
+    // even when `until` omits unknown, but a cleared status while it reloads must not.
+    messages.length = 0;
+    const shellAgent = {
+      ...liveTerminals[0],
+      foreground: { argv: ["pi"], name: "pi" },
+      reported: true,
+      status: { app: "pi", state: "working" },
+    };
+    const sendEvent = (type: string) =>
+      subscriberSocket!.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          method: "event",
+          params: { data: {}, seq: 12, terminal: "t7", type },
+        })}\n`
+      );
+    liveTerminals = [shellAgent];
+    subscriberSocket = undefined;
+    await runTool({
+      action: "start",
+      names: ["review.1"],
+      until: ["blocked", "error", "absent"],
+    });
+    await waitFor(() => {
+      expect(subscriberSocket).toBeDefined();
+    });
+
+    liveTerminals = [{ ...shellAgent, status: null }];
+    sendEvent("status");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(messages).toHaveLength(0);
+
+    liveTerminals = [
+      {
+        ...shellAgent,
+        foreground: { argv: ["/bin/zsh", "-li"], name: "zsh" },
+        status: null,
+      },
+    ];
+    sendEvent("foreground");
+    await waitFor(() => {
+      expect(messages).toHaveLength(1);
+    });
+    expect(messages[0]?.message.details).toMatchObject({
+      matched: [{ event: "absent", name: "review.1" }],
+    });
   });
 
   test("renders live widget states and supports /herdr-watch completions and subcommands", async () => {

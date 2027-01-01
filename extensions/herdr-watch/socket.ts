@@ -228,8 +228,30 @@ function normalizeAgent(raw: unknown): HerdrAgentInfo | undefined {
   };
 }
 
+const SHELL_NAME_PATTERN = /^-?(?:(?:ba|z|fi|da|k)?sh|nu|pwsh)$/;
+
+/**
+ * An agent opened in a shell leaves its terminal live when it exits: core clears
+ * the status and the interactive shell returns to the foreground. A cleared
+ * status alone is not enough, since agents also clear it while reloading.
+ */
+function hasExitedToShell(raw: Record<string, unknown>): boolean {
+  if (raw.reported !== true || isRecord(raw.status)) return false;
+  const foreground = raw.foreground;
+  return (
+    isRecord(foreground) &&
+    typeof foreground.name === "string" &&
+    SHELL_NAME_PATTERN.test(foreground.name) &&
+    Array.isArray(foreground.argv) &&
+    foreground.argv
+      .slice(1)
+      .every((arg) => typeof arg === "string" && arg.startsWith("-"))
+  );
+}
+
 function normalizeCoreTerminal(raw: unknown): HerdrAgentInfo | undefined {
   if (!isRecord(raw) || typeof raw.address !== "string") return undefined;
+  if (hasExitedToShell(raw)) return undefined;
   const statusObj = isRecord(raw.status) ? raw.status : undefined;
   const rawState = statusObj?.state;
   const agent_status: HerdrAgentStatus =
@@ -287,6 +309,7 @@ function mapCoreEvent(params: Record<string, unknown>): HerdrEventEnvelope | und
   if (!terminal) return undefined;
 
   switch (type) {
+    case "foreground":
     case "status":
     case "turn":
       return {

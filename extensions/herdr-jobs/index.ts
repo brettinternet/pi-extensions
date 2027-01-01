@@ -27,6 +27,7 @@ import { wrapCommandWithActiveSandbox } from "../sandbox/runtime.ts";
 import { renderHerdrJobMessage } from "./message.ts";
 import {
   createJobTransport,
+  HerdrSocketError,
   type HerdrEnvironment,
   type HerdrEventEnvelope,
   type HerdrJobSubscription,
@@ -846,8 +847,10 @@ export function registerHerdrJobs(
         handlePaneClosed(job);
       }
       return handle;
-    } catch {
-      if (job.status === "running") {
+    } catch (error) {
+      if (error instanceof HerdrSocketError && error.code === "not_found") {
+        handlePaneClosed(job);
+      } else if (job.status === "running") {
         scheduleReconnect(job);
       }
       return undefined;

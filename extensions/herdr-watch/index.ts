@@ -86,7 +86,7 @@ export const herdrWatchParameters = Type.Object(
           maxItems: 6,
           minItems: 1,
           description:
-            "Agent states that wake Pi (default: blocked, done, idle, error, unknown; absent always wakes).",
+            "Agent states that wake Pi (default: blocked, done, idle, error, unknown). absent means the agent exited or its terminal is gone, and always wakes.",
         }
       )
     ),
@@ -443,6 +443,15 @@ export function registerHerdrWatch(
     return paneId !== undefined && watch.paneIds.has(paneId);
   };
 
+  const scheduleRefresh = (watch: ActiveWatch, delayMs = coalesceMs) => {
+    if (active !== watch || watch.coalesceTimer) return;
+    watch.coalesceTimer = setTimeout(() => {
+      watch.coalesceTimer = undefined;
+      void refreshWatch(watch);
+    }, delayMs);
+    watch.coalesceTimer.unref?.();
+  };
+
   const refreshWatch = async (watch: ActiveWatch): Promise<void> => {
     if (active !== watch) return;
     if (watch.refreshing) {
@@ -472,7 +481,8 @@ export function registerHerdrWatch(
         });
       }
     } catch {
-      // Transient list error; reconnect/timeout will recover.
+      // The event that prompted this refresh will not repeat, so retry it.
+      scheduleRefresh(watch, reconnectDelays[0] ?? 1_000);
     } finally {
       watch.refreshing = false;
       if (active === watch && watch.refreshPending) {
@@ -480,15 +490,6 @@ export function registerHerdrWatch(
         void refreshWatch(watch);
       }
     }
-  };
-
-  const scheduleRefresh = (watch: ActiveWatch) => {
-    if (active !== watch || watch.coalesceTimer) return;
-    watch.coalesceTimer = setTimeout(() => {
-      watch.coalesceTimer = undefined;
-      void refreshWatch(watch);
-    }, coalesceMs);
-    watch.coalesceTimer.unref?.();
   };
 
   const scheduleReconnect = (watch: ActiveWatch) => {

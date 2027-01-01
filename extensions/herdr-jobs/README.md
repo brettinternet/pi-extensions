@@ -4,6 +4,7 @@ Run and monitor observable background commands in Herdr panes or `herdr-core` (`
 
 - Classic Herdr: launches commands in a visible Herdr pane (`auto` split, `right`, `down`, or new `tab`) without stealing focus, delivering exact exit codes over a private Unix control socket without echoing command text into PTY scrollback.
 - `herdr-core`: when `herdr-app` has an open window, creates visible splits/tabs via `herdr-app do` (which also appear in `hc-tui` via shared layout); otherwise falls back to `terminal.run` directly (inheriting `herdr.space`/`herdr.tab` labels for explicit `right`/`down`/`tab` placement in `hc-tui`), subscribes to `events.subscribe` for exit codes and lifecycle events, and uses `terminal.read`, `terminal.send`, `terminal.keys`, `terminal.kill`, and `terminal.rm`.
+- App tabs are started with `terminal.run` and `herdr.space`/`herdr.tab` labels, which the app adopts as a tab. Don't use the app's `tab.new` with `argv`: it wraps the command in an interactive shell that outlives it, so the job never reports an exit. The app closes a job's split or tab when the command exits; its output stays available through `action: "read"` until the job is closed.
 - Supports event-driven output monitoring (`match` or `regex`):
   - `matchMode: "once"` wakes when a service becomes ready (e.g. `"Listening on"`).
   - `matchMode: "every"` wakes on newly appended matching lines with scrollback diffing, cooldowns, and `maxWakes` flood protection.

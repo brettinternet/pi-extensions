@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import net from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -115,6 +116,8 @@ const SUBSCRIBE_TIMEOUT_MS = 3_000;
 const HERDR_APP_TIMEOUT_MS = 2_500;
 const CANONICAL_RETRY_DEADLINE_MS = 8_000;
 const CANONICAL_RETRY_DELAY_MS = 150;
+const TAB_ADOPT_ATTEMPTS = 20;
+const TAB_ADOPT_DELAY_MS = 100;
 
 export interface JobTransportOptions {
   readonly runHerdrApp?: (args: readonly string[]) => Promise<string | null>;
@@ -511,6 +514,64 @@ export function createJobTransport(
     return { appAvailable: true };
   };
 
+  const nameAppTab = async (
+    tabId: string,
+    terminalId: string,
+    options: { readonly focus?: boolean; readonly label: string }
+  ): Promise<void> => {
+    // The app adopts labelled terminals asynchronously, so the tab may not exist yet.
+    for (let attempt = 0; attempt < TAB_ADOPT_ATTEMPTS; attempt += 1) {
+      const renamed = await runHerdrApp([
+        "do",
+        "tab.rename",
+        JSON.stringify({ id: tabId, name: options.label }),
+      ]);
+      if (renamed !== null) {
+        if (options.focus) {
+          await runHerdrApp([
+            "do",
+            "pane.focus",
+            JSON.stringify({ terminal: terminalId }),
+          ]);
+        }
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, TAB_ADOPT_DELAY_MS).unref?.();
+      });
+    }
+  };
+
+  /**
+   * The app's own `tab.new` runs argv inside an interactive shell that outlives
+   * it, so the terminal never finishes and the exit code is lost. Run the command
+   * directly in core and let the app adopt it as a tab through its labels.
+   */
+  const startInAppTab = async (
+    options: {
+      readonly command: string;
+      readonly cwd: string;
+      readonly focus?: boolean;
+      readonly label: string;
+    },
+    spaceId: string
+  ): Promise<HerdrPaneInfo> => {
+    const tabId = `pi-job-${randomBytes(6).toString("hex")}`;
+    const response = await call("terminal.run", {
+      cwd: options.cwd,
+      labels: {
+        "herdr.space": spaceId,
+        "herdr.tab": tabId,
+        "pi.herdr_job": options.label,
+      },
+      line: options.command,
+      no_parent: true,
+    });
+    const pane = normalizeCoreTerminalAsPane(response.result, options.label);
+    void nameAppTab(tabId, pane.pane_id, options);
+    return pane;
+  };
+
   const tryStartInHerdrApp = async (options: {
     readonly command: string;
     readonly cwd: string;
@@ -527,33 +588,10 @@ export function createJobTransport(
     const placement = options.placement ?? "auto";
     const argv = shellArgv(options.command);
 
-    const openTab = async (
-      spaceId?: string
-    ): Promise<Record<string, unknown> | undefined> => {
-      const stdout = await runHerdrApp([
-        "do",
-        "tab.new",
-        JSON.stringify({
-          argv,
-          focus: Boolean(options.focus),
-          folder: options.cwd,
-          name: options.label,
-          ...(spaceId ? { space: spaceId } : {}),
-        }),
-      ]);
-      if (!stdout) return undefined;
-      const parsed = parseLine(stdout);
-      return parsed && typeof parsed.terminal === "string" && parsed.terminal
-        ? parsed
-        : undefined;
-    };
-
     let parsed: Record<string, unknown> | undefined;
     let usedSplit = false;
 
-    if (placement === "tab") {
-      parsed = await openTab(origin?.spaceId);
-    } else if (origin?.paneId) {
+    if (placement !== "tab" && origin?.paneId) {
       const stdout = await runHerdrApp([
         "do",
         "pane.split",
@@ -574,12 +612,11 @@ export function createJobTransport(
           usedSplit = true;
         }
       }
-      if (!parsed && origin.spaceId) {
-        parsed = await openTab(origin.spaceId);
-      }
-    } else if (origin?.spaceId) {
-      parsed = await openTab(origin.spaceId);
-    } else {
+    }
+    if (!parsed && origin?.spaceId) {
+      return startInAppTab(options, origin.spaceId);
+    }
+    if (!parsed) {
       const stdout = await runHerdrApp([
         "do",
         "terminal.open",
@@ -1135,6 +1172,11 @@ export function createJobTransport(
 
             if (runtime === "herdr-core") {
               if (parsed.method === "event" && isRecord(parsed.params)) {
+                if (parsed.params.type === "missed") {
+                  // Events were dropped; resubscribing replays current state.
+                  reportClose();
+                  return;
+                }
                 const mapped = mapCoreJobEvent(parsed.params);
                 if (mapped) handlers.onEvent(mapped);
               }
