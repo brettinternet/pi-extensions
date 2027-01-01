@@ -121,7 +121,8 @@ class FakeTransport implements HerdrTransport {
   }
 }
 
-function createHarness(transport: HerdrTransport, options?: { coalesceMs?: number; reconnectDelaysMs?: readonly number[] }) {
+function createHarness(transport: HerdrTransport, options?: { coalesceMs?: number; entries?: unknown[]; reconnectDelaysMs?: readonly number[] }) {
+  const entries = options?.entries ?? [];
   const hooks = new Map<string, (event: unknown, ctx?: ExtensionContext) => unknown>();
   const commands = new Map<
     string,
@@ -141,6 +142,9 @@ function createHarness(transport: HerdrTransport, options?: { coalesceMs?: numbe
   });
 
   const pi = {
+    appendEntry(customType: string, data: unknown) {
+      entries.push({ customType, data, type: "custom" });
+    },
     on(name: string, handler: (event: unknown, ctx?: ExtensionContext) => unknown) {
       hooks.set(name, handler);
     },
@@ -158,6 +162,7 @@ function createHarness(transport: HerdrTransport, options?: { coalesceMs?: numbe
 
   const ctx = {
     mode: "tui",
+    sessionManager: { getBranch: () => entries },
     ui: {
       notify(message: string, level = "info") {
         notifications.push({ level, message });
@@ -350,6 +355,57 @@ describe("pi-herdr-watch", () => {
 
     await waitFor(() => {
       expect(messages).toHaveLength(1);
+    });
+  });
+
+  test("a watch survives /reload, keeps its deadline, and wakes for changes made meanwhile", async () => {
+    const transport = new FakeTransport();
+    transport.agents = [makeAgent("bl-1"), makeAgent("bl-2")];
+    const reload = (from: ReturnType<typeof createHarness>, entries: unknown[]) => {
+      from.hooks.get("session_shutdown")!({ reason: "reload" });
+      const next = createHarness(transport, { entries });
+      next.hooks.get("session_start")!({ reason: "reload" }, next.ctx);
+      return next;
+    };
+
+    const entries: unknown[] = [];
+    const first = createHarness(transport, { entries });
+    await first.runTool({
+      action: "start",
+      names: ["bl-1", "bl-2"],
+      until: ["blocked"],
+    });
+    const second = reload(first, entries);
+    await waitFor(() => {
+      expect(transport.subscriptions).toHaveLength(2);
+    });
+    expect(second.messages).toHaveLength(0);
+
+    second.hooks.get("session_shutdown")!({ reason: "reload" });
+    transport.agents = [
+      makeAgent("bl-1", { agent_status: "done" }),
+      makeAgent("bl-2", { agent_status: "blocked" }),
+    ];
+    const third = createHarness(transport, { entries });
+    third.hooks.get("session_start")!({ reason: "reload" }, third.ctx);
+    await waitFor(() => {
+      expect(third.messages).toHaveLength(1);
+    });
+    expect(third.messages[0]?.message.details).toMatchObject({
+      matched: [{ event: "blocked", name: "bl-2" }],
+    });
+
+    // A finished watch must not come back on the next reload.
+    const fourth = reload(third, entries);
+    expect(fourth.widgets.size).toBe(0);
+
+    transport.agents = [makeAgent("bl-1")];
+    await fourth.runTool({ action: "start", names: ["bl-1"], timeoutSeconds: 1 });
+    const fifth = reload(fourth, entries);
+    await waitFor(() => {
+      expect(fifth.messages[0]?.message.details).toMatchObject({
+        timed_out: true,
+      });
     });
   });
 

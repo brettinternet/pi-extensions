@@ -8,6 +8,7 @@ Run and monitor observable background commands in Herdr panes or `herdr-core` (`
 - Supports event-driven output monitoring (`match` or `regex`):
   - `matchMode: "once"` wakes when a service becomes ready (e.g. `"Listening on"`).
   - `matchMode: "every"` wakes on newly appended matching lines with scrollback diffing, cooldowns, and `maxWakes` flood protection.
+- Jobs survive `/reload` on `herdr-core`, including output monitors, timeouts, and exits that happen during the reload. Classic Herdr jobs keep running but lose exit tracking, so Pi wakes once to say so. Quitting, `/new`, `/resume`, and `/fork` still detach every job.
 - Shows active and unclosed finished jobs in a live Pi widget, and exposes `/herdr-jobs` with Tab completions.
 
 ## Tool usage

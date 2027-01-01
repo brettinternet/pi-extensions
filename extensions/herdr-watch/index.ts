@@ -22,6 +22,12 @@ import {
   type HerdrWatchState,
 } from "./socket.ts";
 import {
+  SUSPENDED_WATCH_ENTRY_TYPE,
+  suspendedWatchFrom,
+  watchSuspension,
+  type PersistedHerdrWatch,
+} from "./suspension.ts";
+import {
   renderHerdrWatchWidget,
   type WatchedAgentSnapshot,
 } from "./widget.ts";
@@ -169,6 +175,7 @@ interface Evaluation {
 
 interface ActiveWatch {
   coalesceTimer?: ReturnType<typeof setTimeout>;
+  readonly expiresAt: number;
   readonly generation: number;
   readonly ignoreFocused: boolean;
   readonly label: string;
@@ -184,7 +191,6 @@ interface ActiveWatch {
   readonly startedAt: number;
   subscription?: HerdrSubscriptionHandle;
   readonly targets: ReadonlySet<HerdrWatchState>;
-  readonly timeoutSeconds: number;
   timeoutTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -546,6 +552,88 @@ export function registerHerdrWatch(
     }
   };
 
+  const armTimeout = (watch: ActiveWatch) => {
+    watch.timeoutTimer = setTimeout(() => {
+      if (active !== watch) return;
+      void (async () => {
+        let agents: Record<string, WatchedAgentSnapshot> = Object.fromEntries(
+          watch.snapshots.map((snapshot) => [snapshot.name, snapshot])
+        );
+        let matched: MatchedAgentEvent[] = [];
+        try {
+          const finalList = await transport.listAgents();
+          if (active !== watch) return;
+          const finalEval = evaluateAgents(
+            watch.names,
+            finalList,
+            watch.targets,
+            watch.ignoreFocused
+          );
+          agents = finalEval.agents;
+          matched = finalEval.matched;
+        } catch {
+          // Use last known snapshots on timeout if list fails.
+        }
+        wakeAgent(watch, {
+          agents,
+          matched,
+          timed_out: matched.length === 0,
+        });
+      })();
+    }, Math.max(0, watch.expiresAt - now()));
+    watch.timeoutTimer.unref?.();
+  };
+
+  const suspendWatch = (watch: ActiveWatch): PersistedHerdrWatch => ({
+    agents: watch.snapshots,
+    expiresAt: watch.expiresAt,
+    ignoreFocused: watch.ignoreFocused,
+    label: watch.label,
+    names: [...watch.names],
+    startedAt: watch.startedAt,
+    until: [...watch.targets],
+  });
+
+  /** Resume the watch suspended by the previous extension instance on `/reload`. */
+  const resumeWatch = (ctx: ExtensionContext) => {
+    const saved = suspendedWatchFrom(ctx.sessionManager.getBranch());
+    if (saved === null) return;
+    if (!saved) {
+      pi.sendMessage(
+        {
+          content:
+            "The Herdr watch from before the reload could not be restored and will not wake Pi. Start it again if it is still needed.",
+          customType: "herdr-watch",
+          display: true,
+        },
+        { deliverAs: "followUp", triggerTurn: true }
+      );
+      return;
+    }
+    generation += 1;
+    const watch: ActiveWatch = {
+      anyFocused: saved.agents.some((agent) => agent.focused),
+      expiresAt: saved.expiresAt,
+      generation,
+      ignoreFocused: saved.ignoreFocused,
+      label: saved.label,
+      names: saved.names,
+      paneIds: new Set(saved.agents.flatMap((agent) => agent.pane_id ?? [])),
+      reconnectAttempt: 0,
+      reconnecting: false,
+      refreshPending: false,
+      refreshing: false,
+      snapshots: saved.agents,
+      startedAt: saved.startedAt,
+      targets: new Set(saved.until),
+    };
+    active = watch;
+    armTimeout(watch);
+    syncWidget();
+    // Connecting re-evaluates every agent, so changes made during the reload wake.
+    void connectSubscription(watch);
+  };
+
   const startWatch = async (
     params: {
       readonly ignoreFocused: boolean;
@@ -601,8 +689,10 @@ export function registerHerdrWatch(
     }
 
     generation += 1;
+    const startedAt = now();
     const watch: ActiveWatch = {
       anyFocused: initial.anyFocused,
+      expiresAt: startedAt + params.timeoutSeconds * 1_000,
       generation,
       ignoreFocused: params.ignoreFocused,
       label: params.label,
@@ -613,9 +703,8 @@ export function registerHerdrWatch(
       refreshPending: false,
       refreshing: false,
       snapshots: initial.ordered,
-      startedAt: now(),
+      startedAt,
       targets,
-      timeoutSeconds: params.timeoutSeconds,
     };
     active = watch;
 
@@ -671,36 +760,7 @@ export function registerHerdrWatch(
         };
       }
 
-      watch.timeoutTimer = setTimeout(() => {
-        if (active !== watch) return;
-        void (async () => {
-          let agents: Record<string, WatchedAgentSnapshot> = Object.fromEntries(
-            watch.snapshots.map((snapshot) => [snapshot.name, snapshot])
-          );
-          let matched: MatchedAgentEvent[] = [];
-          try {
-            const finalList = await transport.listAgents();
-            if (active !== watch) return;
-            const finalEval = evaluateAgents(
-              watch.names,
-              finalList,
-              watch.targets,
-              watch.ignoreFocused
-            );
-            agents = finalEval.agents;
-            matched = finalEval.matched;
-          } catch {
-            // Use last known snapshots on timeout if list fails.
-          }
-          wakeAgent(watch, {
-            agents,
-            matched,
-            timed_out: matched.length === 0,
-          });
-        })();
-      }, watch.timeoutSeconds * 1_000);
-      watch.timeoutTimer.unref?.();
-
+      armTimeout(watch);
       syncWidget();
       return { agents: verified.agents, watch, watching: true };
     } catch (error) {
@@ -902,10 +962,26 @@ export function registerHerdrWatch(
     teardownWatch();
   };
 
-  pi.on("session_start", reset);
+  pi.on("session_start", (event, ctx) => {
+    reset(event, ctx);
+    // Only a reload continues the same session in the same process.
+    if (event.reason === "reload") resumeWatch(ctx);
+  });
   pi.on("session_before_switch", reset);
   pi.on("session_before_fork", reset);
-  pi.on("session_shutdown", () => teardownWatch());
+  pi.on("session_shutdown", (event) => {
+    try {
+      if (event.reason === "reload") {
+        // Written even when empty so the newest entry always wins.
+        pi.appendEntry(
+          SUSPENDED_WATCH_ENTRY_TYPE,
+          watchSuspension(active ? suspendWatch(active) : null)
+        );
+      }
+    } finally {
+      teardownWatch();
+    }
+  });
 
   return { cancel: () => teardownWatch() };
 }

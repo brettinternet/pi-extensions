@@ -225,8 +225,14 @@ class FakeTransport implements HerdrJobTransport {
 function createHarness(
   transport: HerdrJobTransport,
   channels: FakeChannel[],
-  options?: { closeRaceGraceMs?: number; now?: () => number; outputPollMs?: number }
+  options?: {
+    closeRaceGraceMs?: number;
+    entries?: unknown[];
+    now?: () => number;
+    outputPollMs?: number;
+  }
 ) {
+  const entries = options?.entries ?? [];
   const hooks = new Map<string, (event: unknown, ctx?: ExtensionContext) => unknown>();
   const commands = new Map<
     string,
@@ -254,6 +260,9 @@ function createHarness(
   };
 
   const pi = {
+    appendEntry(customType: string, data: unknown) {
+      entries.push({ customType, data, type: "custom" });
+    },
     on(name: string, handler: (event: unknown, ctx?: ExtensionContext) => unknown) {
       hooks.set(name, handler);
     },
@@ -274,6 +283,7 @@ function createHarness(
   const ctx = {
     cwd: "/workspace/project",
     mode: "tui",
+    sessionManager: { getBranch: () => entries },
     ui: {
       notify(message: string, level = "info") {
         notifications.push({ level, message });
@@ -542,6 +552,74 @@ describe("pi-herdr-jobs", () => {
       pane_closed: true,
       status: "closed",
     });
+  });
+
+  test("jobs survive /reload: core jobs resume their wakes and channel jobs report lost tracking", async () => {
+    class CoreTransport extends FakeTransport {
+      readonly runtime = "herdr-core" as const;
+      startTerminal(options: { cwd: string; focus?: boolean; label: string }) {
+        return this.createTab({ ...options, focus: false });
+      }
+    }
+    const transport = new CoreTransport();
+    const entries: unknown[] = [];
+    const before = createHarness(transport, [], { entries });
+    const started = (
+      await before.runTool({
+        action: "start",
+        command: "bun dev",
+        label: "dev",
+        match: "ready",
+        timeoutSeconds: 1,
+      })
+    ).details as Record<string, unknown>;
+    const paneId = started.pane_id as string;
+
+    before.hooks.get("session_shutdown")!({ reason: "reload" });
+    transport.paneText.set(paneId, "ready\n");
+
+    const after = createHarness(transport, [], { entries });
+    after.hooks.get("session_start")!({ reason: "reload" }, after.ctx);
+    await waitFor(() => {
+      expect(after.messages.map(({ message }) => message.details)).toMatchObject([
+        { event: "output_matched", id: started.id },
+      ]);
+    });
+    await waitFor(() => {
+      expect(after.messages[1]?.message.details).toMatchObject({
+        event: "timeout",
+      });
+    });
+    transport.emit({
+      data: { exit_code: 3, pane_id: paneId },
+      event: "pane.exited",
+    });
+    await waitFor(() => {
+      expect(after.messages[2]?.message.details).toMatchObject({
+        event: "exited",
+        exit_code: 3,
+        id: started.id,
+      });
+    });
+    expect(before.messages).toHaveLength(0);
+
+    // Starting another session must not resurrect jobs from the saved entry.
+    const resumed = createHarness(transport, [], { entries });
+    resumed.hooks.get("session_start")!({ reason: "resume" }, resumed.ctx);
+    expect(resumed.widgets.size).toBe(0);
+
+    const classic = new FakeTransport();
+    const classicEntries: unknown[] = [];
+    const classicBefore = createHarness(classic, [new FakeChannel()], {
+      entries: classicEntries,
+    });
+    await classicBefore.runTool({ action: "start", command: "make" });
+    classicBefore.hooks.get("session_shutdown")!({ reason: "reload" });
+    const classicAfter = createHarness(classic, [], { entries: classicEntries });
+    classicAfter.hooks.get("session_start")!({ reason: "reload" }, classicAfter.ctx);
+    expect(classicAfter.messages.map(({ message }) => message.details)).toMatchObject([
+      { event: "untracked", status: "untracked" },
+    ]);
   });
 
   test("real local bootstrap round-trips exit codes, hides command from launchLine, and stops cleanly", async () => {

@@ -20,6 +20,8 @@ herdr_watch({
 - `absent` means the terminal is gone or, on `herdr-core`, that the agent exited and left its terminal at a shell prompt.
 - Calling `action: "start"` replaces any prior active watch for the session. Use `action: "status"` or `action: "cancel"` to inspect or stop it.
 
+- The active watch survives `/reload` with its original deadline and wakes for changes made meanwhile. Quitting, `/new`, `/resume`, and `/fork` end it.
+
 ## Command
 
 ```text

@@ -1,7 +1,12 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-export type HerdrJobStatus = "running" | "exited" | "stopped" | "closed";
+export type HerdrJobStatus =
+  | "running"
+  | "exited"
+  | "stopped"
+  | "closed"
+  | "untracked";
 
 export interface HerdrJobWidgetEntry {
   readonly exitCode: number | null;

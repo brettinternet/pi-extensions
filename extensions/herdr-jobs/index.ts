@@ -37,6 +37,12 @@ import {
   type HerdrSubscriptionHandle,
 } from "./socket.ts";
 import {
+  jobSuspension,
+  SUSPENDED_JOBS_ENTRY_TYPE,
+  suspendedJobsFrom,
+  type PersistedJob,
+} from "./suspension.ts";
+import {
   renderHerdrJobsWidget,
   type HerdrJobStatus,
   type HerdrJobWidgetEntry,
@@ -256,6 +262,8 @@ interface ManagedJob {
   readonly cooldownMs: number;
   readonly cwd: string;
   exitCode: number | null;
+  /** The command exited but its outcome has not been reported yet. */
+  exitPending: boolean;
   exitPromise?: Promise<void>;
   finishedAt?: number;
   readonly id: string;
@@ -280,6 +288,8 @@ interface ManagedJob {
   stopRequested: boolean;
   subscription?: HerdrSubscriptionHandle;
   readonly tabId: string;
+  timeoutAt?: number;
+  readonly timeoutSeconds?: number;
   timeoutTimer?: ReturnType<typeof setTimeout>;
   wakeCount: number;
   readonly wakeOnExit: boolean;
@@ -316,6 +326,53 @@ function jobSummary(job: ManagedJob, now: number) {
     tab_id: job.tabId,
     wake_on_exit: job.wakeOnExit,
     workspace_id: job.workspaceId,
+  };
+}
+
+function toPersistedJob(job: ManagedJob): PersistedJob {
+  const wireMatch = job.matcher?.wireMatch;
+  return {
+    closeOnExit: job.closeOnExit,
+    command: job.command,
+    cooldownMs: job.cooldownMs,
+    cwd: job.cwd,
+    exitCode: job.exitCode,
+    finishedAt: job.finishedAt,
+    hasChannel: job.channel !== undefined,
+    id: job.id,
+    label: job.label,
+    lastSnapshotLines: job.monitorActive ? job.lastSnapshotLines : [],
+    lastWakeAt: job.lastWakeAt,
+    match: wireMatch?.type === "substring" ? wireMatch.value : undefined,
+    matchMode: job.matchMode,
+    maxWakes: job.maxWakes,
+    monitorActive: job.monitorActive,
+    paneClosed: job.paneClosed,
+    paneId: job.paneId,
+    pendingMatchedLines: job.pendingMatchedLines,
+    regex: wireMatch?.type === "regex" ? wireMatch.value : undefined,
+    startedAt: job.startedAt,
+    // Resubscribing replays an exit that was not reported before the reload.
+    status: job.exitPending ? "running" : job.status,
+    tabId: job.tabId,
+    timeoutAt: job.timeoutAt,
+    timeoutSeconds: job.timeoutSeconds,
+    wakeCount: job.wakeCount,
+    wakeOnExit: job.wakeOnExit,
+    workspaceId: job.workspaceId,
+  };
+}
+
+function fromPersistedJob(saved: PersistedJob): ManagedJob {
+  const { hasChannel: _hasChannel, match, regex, ...fields } = saved;
+  return {
+    ...fields,
+    exitPending: false,
+    matcher: compileOutputMatcher({ match, regex }),
+    outputPolling: false,
+    reconnectAttempt: 0,
+    starting: false,
+    stopRequested: false,
   };
 }
 
@@ -551,6 +608,8 @@ export function registerHerdrJobs(
     tail?: string,
     renderMeta?: Record<string, unknown>
   ) => {
+    // Work still in flight after a reload or close belongs to nobody here.
+    if (jobs.get(job.id) !== job) return;
     const payload = {
       event: eventType,
       ...jobSummary(job, now()),
@@ -693,6 +752,7 @@ export function registerHerdrJobs(
     if (job.status !== "running") return job.exitPromise ?? Promise.resolve();
     const exitedDuringStart = job.starting;
     job.exitCode = code;
+    job.exitPending = true;
     job.finishedAt = now();
     job.status = job.stopRequested ? "stopped" : "exited";
     teardownJobWatchers(job);
@@ -700,11 +760,13 @@ export function registerHerdrJobs(
 
     const finish = (async () => {
       const tail = job.paneClosed ? "" : await readTailSafe(job.paneId);
+      if (jobs.get(job.id) !== job) return;
       if (job.closeOnExit && !job.paneClosed) {
         await transport.closePane(job.paneId);
         job.paneClosed = true;
         syncWidget();
       }
+      job.exitPending = false;
 
       if (exitedDuringStart) {
         job.initialExitTail = tail;
@@ -857,6 +919,69 @@ export function registerHerdrJobs(
     }
   };
 
+  const armTimeout = (job: ManagedJob) => {
+    if (job.timeoutAt === undefined || job.status !== "running") return;
+    job.timeoutTimer = setTimeout(() => {
+      job.timeoutTimer = undefined;
+      if (job.status !== "running") return;
+      void readTailSafe(job.paneId).then((tail) => {
+        if (job.status !== "running") return;
+        job.timeoutAt = undefined;
+        const headline = `Herdr job ${job.id} (${job.label}) reached timeout (${job.timeoutSeconds}s) while still running.`;
+        emitWake(
+          job,
+          "timeout",
+          headline,
+          { timed_out: true },
+          tail,
+          { timeout_seconds: job.timeoutSeconds }
+        );
+      });
+    }, Math.max(0, job.timeoutAt - now()));
+    job.timeoutTimer.unref?.();
+  };
+
+  /** Resume jobs suspended by the previous extension instance on `/reload`. */
+  const resumeJobs = (ctx: ExtensionContext) => {
+    const suspended = suspendedJobsFrom(ctx.sessionManager.getBranch());
+    if (!suspended) {
+      pi.sendMessage(
+        {
+          content:
+            "Herdr jobs from before the reload could not be restored and will not wake Pi. Check their terminals directly.",
+          customType: "herdr-job",
+          display: true,
+        },
+        { deliverAs: "followUp", triggerTurn: true }
+      );
+      return;
+    }
+    for (const saved of suspended) {
+      const job = fromPersistedJob(saved);
+      jobs.set(job.id, job);
+      if (job.status !== "running") continue;
+      if (saved.hasChannel) {
+        const expectsWake =
+          job.wakeOnExit || job.monitorActive || job.timeoutAt !== undefined;
+        job.status = "untracked";
+        job.monitorActive = false;
+        job.finishedAt = now();
+        if (expectsWake) {
+          emitWake(
+            job,
+            "untracked",
+            `Herdr job ${job.id} (${job.label}) can no longer be tracked after the reload and will not wake Pi again. Read pane ${job.paneId} to check it.`,
+            {}
+          );
+        }
+        continue;
+      }
+      armTimeout(job);
+      void connectSubscription(job).then(() => startOutputPoller(job, true));
+    }
+    syncWidget();
+  };
+
   const pickSplitDirection = async (
     placement: "auto" | "right" | "down"
   ): Promise<HerdrSplitDirection> => {
@@ -970,6 +1095,7 @@ export function registerHerdrJobs(
         cooldownMs,
         cwd,
         exitCode: null,
+        exitPending: false,
         id,
         label,
         lastSnapshotLines: [],
@@ -988,6 +1114,7 @@ export function registerHerdrJobs(
         status: "running",
         stopRequested: false,
         tabId: pane.tab_id,
+        timeoutSeconds: params.timeoutSeconds,
         wakeCount: 0,
         wakeOnExit,
         workspaceId: pane.workspace_id,
@@ -1038,24 +1165,9 @@ export function registerHerdrJobs(
         startOutputPoller(job, true);
       }
 
-      if (params.timeoutSeconds !== undefined && job.status === "running") {
-        job.timeoutTimer = setTimeout(() => {
-          job.timeoutTimer = undefined;
-          if (job.status !== "running") return;
-          void readTailSafe(job.paneId).then((tail) => {
-            if (job.status !== "running") return;
-            const headline = `Herdr job ${job.id} (${job.label}) reached timeout (${params.timeoutSeconds}s) while still running.`;
-            emitWake(
-              job,
-              "timeout",
-              headline,
-              { timed_out: true },
-              tail,
-              { timeout_seconds: params.timeoutSeconds }
-            );
-          });
-        }, params.timeoutSeconds * 1_000);
-        job.timeoutTimer.unref?.();
+      if (params.timeoutSeconds !== undefined) {
+        job.timeoutAt = now() + params.timeoutSeconds * 1_000;
+        armTimeout(job);
       }
 
       if (job.exitPromise) {
@@ -1493,10 +1605,26 @@ export function registerHerdrJobs(
     detachAllJobs();
   };
 
-  pi.on("session_start", reset);
+  pi.on("session_start", (event, ctx) => {
+    reset(event, ctx);
+    // Only a reload continues the same session in the same process.
+    if (event.reason === "reload") resumeJobs(ctx);
+  });
   pi.on("session_before_switch", reset);
   pi.on("session_before_fork", reset);
-  pi.on("session_shutdown", () => detachAllJobs());
+  pi.on("session_shutdown", (event) => {
+    try {
+      if (event.reason === "reload") {
+        // Written even when empty so the newest entry always wins.
+        pi.appendEntry(
+          SUSPENDED_JOBS_ENTRY_TYPE,
+          jobSuspension([...jobs.values()].map(toPersistedJob))
+        );
+      }
+    } finally {
+      detachAllJobs();
+    }
+  });
 
   return { cleanup: () => detachAllJobs() };
 }
