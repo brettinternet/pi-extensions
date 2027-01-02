@@ -473,7 +473,10 @@ export function registerHerdrJobs(
         (job) =>
           job.outputWakesPending > 0 ||
           (job.exitPending && job.wakeOnExit && !job.stopRequested) ||
-          (job.status === "running" && (job.wakeOnExit || job.monitorActive))
+          (job.status === "running" &&
+            (job.wakeOnExit ||
+              job.monitorActive ||
+              job.timeoutAt !== undefined))
       );
     if (busy === lastBusy) return;
     lastBusy = busy;

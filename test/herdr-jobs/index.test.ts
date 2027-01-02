@@ -571,7 +571,7 @@ describe("pi-herdr-jobs", () => {
     const dropped = new FakeChannel();
     const { busy, busyAtSend, hooks, messages, runTool, session } = createHarness(
       transport,
-      [exits, new FakeChannel(), new FakeChannel(), dropped]
+      [exits, new FakeChannel(), new FakeChannel(), new FakeChannel(), dropped]
     );
     const start = async (params: Partial<HerdrJobParameters> = {}) =>
       (await runTool({ action: "start", command: "make", ...params }))
@@ -605,17 +605,21 @@ describe("pi-herdr-jobs", () => {
     });
     await expectHeldUntilSettled(3);
 
+    await start({ timeoutSeconds: 0.05, wakeOnExit: false });
+    expect(busy).toEqual([true]);
+    await expectHeldUntilSettled(4);
+
     // Closing a job while its exit output is still being read drops the wake.
     const job = await start();
     dropped.emitExit(0);
     await runTool({ action: "close", id: job.id });
     expect(busy).toEqual([true, false]);
-    expect(busyAtSend).toHaveLength(3);
+    expect(busyAtSend).toHaveLength(4);
 
     session.sendError = new Error("stale session");
     const failed = await start();
     transport.emit({ data: { pane_id: failed.pane_id }, event: "pane.closed" });
-    await waitFor(() => expect(busyAtSend).toHaveLength(4));
+    await waitFor(() => expect(busyAtSend).toHaveLength(5));
     expect(busy).toEqual([true, false, true, false]);
   });
 
