@@ -13,6 +13,8 @@ import loopExtension, {
   readLoopState,
   type LoopState,
 } from "../../extensions/loop/index.ts";
+import { registerHerdrJobs } from "../../extensions/herdr-jobs/index.ts";
+import { registerHerdrWatch } from "../../extensions/herdr-watch/index.ts";
 
 const plainTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
 
@@ -994,6 +996,95 @@ describe("loop lifecycle", () => {
     harness.setIdle(true);
     await harness.settle();
     expect(harness.prompts).toHaveLength(2);
+  });
+
+  test.each(["watch", "job"] as const)("handles the last herdr %s wake in the same session", async (kind) => {
+    const harness = createHarness();
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
+    let execute!: (...args: any[]) => Promise<unknown>;
+    const wakes: any[] = [];
+    const pi = {
+      appendEntry: () => {},
+      events: { emit: harness.emit },
+      // Both extensions share the session, so each sees every event.
+      on: (name: string, handler: (...args: any[]) => any) => {
+        const loopHandler = harness.handlers.get(name);
+        harness.handlers.set(name, (...args) => {
+          const result = loopHandler?.(...args);
+          handler(...args);
+          return result;
+        });
+      },
+      registerCommand: () => {},
+      registerMessageRenderer: () => {},
+      registerTool: (tool: any) => { execute = tool.execute; },
+      // Pi marks the run active at once, then starts the turn asynchronously.
+      sendMessage: (message: unknown) => {
+        wakes.push({ message, session: harness.current });
+        harness.setIdle(false);
+      },
+    } as unknown as ExtensionAPI;
+
+    let emit!: (event: any) => void;
+    const subscribe = async (_requested: unknown, handlers: { onEvent: (event: any) => void }) => {
+      emit = handlers.onEvent;
+      return { close: () => {} };
+    };
+    const pane = { focused: false, pane_id: "p1", tab_id: "t1", workspace_id: "w1" };
+    let agentStatus = "working";
+    if (kind === "watch") {
+      registerHerdrWatch(pi, {
+        coalesceMs: 1,
+        transport: {
+          isAvailable: () => true,
+          listAgents: async () => [{ ...pane, agent_status: agentStatus, name: "worker" }],
+          subscribe,
+        } as any,
+      });
+    } else {
+      registerHerdrJobs(pi, {
+        env: {},
+        transport: {
+          getPane: async () => pane,
+          isAvailable: () => true,
+          readPane: async () => { await tick(); return { text: "done" }; },
+          runtime: "herdr-core",
+          startTerminal: async () => pane,
+          subscribe,
+        } as any,
+      });
+    }
+
+    await harness.command.handler("2 supervise", harness.context);
+    const origin = harness.current;
+    harness.agentStart();
+    await execute(
+      "call-1",
+      kind === "watch" ? { action: "start", names: ["worker"] } : { action: "start", command: "make" },
+      undefined,
+      undefined,
+      harness.commandContext(),
+    );
+    await harness.settle();
+    expect(harness.current).toBe(origin);
+
+    agentStatus = "done";
+    emit(kind === "watch"
+      ? { event: "pane.agent_status_changed", data: { pane_id: "p1" } }
+      : { event: "pane.exited", data: { exit_code: 0, pane_id: "p1" } });
+    for (let tries = 0; wakes.length === 0 && tries < 50; tries += 1) await tick();
+    await tick();
+    expect(harness.current).toBe(origin);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].session).toBe(origin);
+
+    harness.agentStart();
+    harness.handlers.get("message_start")?.({ message: { ...wakes[0].message, role: "custom" } }, harness.commandContext());
+    harness.agentEnd("stop");
+    expect(harness.current).toBe(origin);
+    await harness.settle();
+    expect(harness.parents).toHaveLength(2);
+    expect(harness.state()?.currentIteration).toBe(2);
   });
 
   test("async review keeps its session through yield, completion delivery, and parent result processing", async () => {

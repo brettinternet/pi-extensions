@@ -24,6 +24,7 @@ import {
   type HerdrSubscriptionHandlers,
   type HerdrTransport,
 } from "../../extensions/herdr-watch/socket.ts";
+import { SUSPENDED_WATCH_ENTRY_TYPE } from "../../extensions/herdr-watch/suspension.ts";
 import { renderHerdrWatchWidget } from "../../extensions/herdr-watch/widget.ts";
 
 interface SentMessage {
@@ -141,10 +142,14 @@ function createHarness(transport: HerdrTransport, options?: { coalesceMs?: numbe
     else widgets.set(key, factory);
   });
 
+  const busy: boolean[] = [];
+  const busyAtSend: Array<boolean | undefined> = [];
+  const session = { idle: true, sendError: undefined as Error | undefined };
   const pi = {
     appendEntry(customType: string, data: unknown) {
       entries.push({ customType, data, type: "custom" });
     },
+    events: { emit: (_channel: string, value: boolean) => busy.push(value) },
     on(name: string, handler: (event: unknown, ctx?: ExtensionContext) => unknown) {
       hooks.set(name, handler);
     },
@@ -156,11 +161,14 @@ function createHarness(transport: HerdrTransport, options?: { coalesceMs?: numbe
       tool = def;
     },
     sendMessage(message: SentMessage["message"], sendOptions: Record<string, unknown>) {
+      busyAtSend.push(busy.at(-1));
+      if (session.sendError) throw session.sendError;
       messages.push({ message, options: sendOptions });
     },
   } as unknown as ExtensionAPI;
 
   const ctx = {
+    isIdle: () => session.idle,
     mode: "tui",
     sessionManager: { getBranch: () => entries },
     ui: {
@@ -191,7 +199,7 @@ function createHarness(transport: HerdrTransport, options?: { coalesceMs?: numbe
     );
   };
 
-  return { commands, ctx, hooks, messages, notifications, runTool, setWidget, widgets };
+  return { busy, busyAtSend, commands, ctx, hooks, messages, notifications, runTool, session, setWidget, widgets };
 }
 
 const plainTheme = {
@@ -407,6 +415,67 @@ describe("pi-herdr-watch", () => {
         timed_out: true,
       });
     });
+  });
+
+  test("stays busy from the wake until the turn that handles it settles", async () => {
+    const transport = new FakeTransport();
+    const { busy, busyAtSend, ctx, hooks, messages, notifications, runTool, session } =
+      createHarness(transport);
+    const wake = async () => {
+      transport.agents = [makeAgent("bl-1")];
+      await runTool({ action: "start", names: ["bl-1"] });
+      const sends = busyAtSend.length;
+      transport.agents = [makeAgent("bl-1", { agent_status: "done" })];
+      transport.emit({
+        data: { pane_id: "w1:p-bl-1" },
+        event: "pane.agent_status_changed",
+      });
+      await waitFor(() => expect(busyAtSend).toHaveLength(sends + 1));
+      expect(busyAtSend.at(-1)).toBe(true);
+    };
+
+    await wake();
+    // Pi defers a wake sent while another run is settling.
+    hooks.get("agent_settled")!({});
+    expect(busy).toEqual([true]);
+    hooks.get("message_start")!({
+      message: { ...messages[0]!.message, role: "custom" },
+    });
+    expect(busy).toEqual([true]);
+    hooks.get("agent_settled")!({});
+    expect(busy).toEqual([true, false]);
+
+    // Pi can drop a wake queued into an active run without delivering it.
+    session.idle = false;
+    await wake();
+    expect(busy).toEqual([true, false, true]);
+    hooks.get("agent_settled")!({});
+    expect(busy).toEqual([true, false, true, false]);
+
+    session.idle = true;
+    session.sendError = new Error("stale session");
+    await wake();
+    expect(busy).toEqual([true, false, true, false, true, false]);
+    expect(notifications.at(-1)?.message).toContain("stale session");
+
+    session.sendError = undefined;
+    await wake();
+    hooks.get("session_start")!({ reason: "new" }, ctx);
+    expect(busy.at(-1)).toBe(false);
+  });
+
+  test("an unreadable saved watch stays busy until its failure notice is handled", () => {
+    const { busy, busyAtSend, ctx, hooks, messages } = createHarness(
+      new FakeTransport(),
+      { entries: [{ customType: SUSPENDED_WATCH_ENTRY_TYPE, data: {}, type: "custom" }] }
+    );
+    hooks.get("session_start")!({ reason: "reload" }, ctx);
+    expect(busyAtSend).toEqual([true]);
+    hooks.get("message_start")!({
+      message: { ...messages[0]!.message, role: "custom" },
+    });
+    hooks.get("agent_settled")!({});
+    expect(busy).toEqual([true, false]);
   });
 
   test("cancel and session_shutdown tear down cleanly without waking", async () => {

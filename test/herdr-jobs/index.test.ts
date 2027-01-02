@@ -36,6 +36,7 @@ import {
   type HerdrSplitDirection,
   type HerdrSubscriptionHandlers,
 } from "../../extensions/herdr-jobs/socket.ts";
+import { SUSPENDED_JOBS_ENTRY_TYPE } from "../../extensions/herdr-jobs/suspension.ts";
 import { renderHerdrJobsWidget } from "../../extensions/herdr-jobs/widget.ts";
 
 interface SentMessage {
@@ -259,10 +260,14 @@ function createHarness(
     },
   };
 
+  const busy: boolean[] = [];
+  const busyAtSend: Array<boolean | undefined> = [];
+  const session = { idle: true, sendError: undefined as Error | undefined };
   const pi = {
     appendEntry(customType: string, data: unknown) {
       entries.push({ customType, data, type: "custom" });
     },
+    events: { emit: (_channel: string, value: boolean) => busy.push(value) },
     on(name: string, handler: (event: unknown, ctx?: ExtensionContext) => unknown) {
       hooks.set(name, handler);
     },
@@ -276,12 +281,15 @@ function createHarness(
       tool = def;
     },
     sendMessage(message: SentMessage["message"], sendOptions: Record<string, unknown>) {
+      busyAtSend.push(busy.at(-1));
+      if (session.sendError) throw session.sendError;
       messages.push({ message, options: sendOptions });
     },
   } as unknown as ExtensionAPI;
 
   const ctx = {
     cwd: "/workspace/project",
+    isIdle: () => session.idle,
     mode: "tui",
     sessionManager: { getBranch: () => entries },
     ui: {
@@ -321,6 +329,8 @@ function createHarness(
   };
 
   return {
+    busy,
+    busyAtSend,
     commands,
     ctx,
     hooks,
@@ -328,6 +338,7 @@ function createHarness(
     messages,
     notifications,
     runTool,
+    session,
     widgets,
   };
 }
@@ -552,6 +563,75 @@ describe("pi-herdr-jobs", () => {
       pane_closed: true,
       status: "closed",
     });
+  });
+
+  test("stays busy from each kind of wake until the turn that handles it settles", async () => {
+    const transport = new FakeTransport();
+    const exits = new FakeChannel();
+    const dropped = new FakeChannel();
+    const { busy, busyAtSend, hooks, messages, runTool, session } = createHarness(
+      transport,
+      [exits, new FakeChannel(), new FakeChannel(), dropped]
+    );
+    const start = async (params: Partial<HerdrJobParameters> = {}) =>
+      (await runTool({ action: "start", command: "make", ...params }))
+        .details as Record<string, string>;
+    const expectHeldUntilSettled = async (sends: number) => {
+      await waitFor(() => expect(busyAtSend).toHaveLength(sends));
+      expect(busyAtSend.at(-1)).toBe(true);
+      hooks.get("message_start")!({
+        message: { ...messages.at(-1)!.message, role: "custom" },
+      });
+      expect(busy).toEqual([true]);
+      hooks.get("agent_settled")!({});
+      expect(busy).toEqual([true, false]);
+      busy.length = 0;
+    };
+
+    // A failed pane close must neither lose the wake nor hold busy.
+    await start({ closeOnExit: true });
+    vi.spyOn(transport, "closePane").mockRejectedValueOnce(new Error("no socket"));
+    exits.emitExit(0);
+    await expectHeldUntilSettled(1);
+
+    const closed = await start();
+    transport.emit({ data: { pane_id: closed.pane_id }, event: "pane.closed" });
+    await expectHeldUntilSettled(2);
+
+    const matched = await start({ match: "ready", wakeOnExit: false });
+    transport.emit({
+      data: { matched_line: "ready", pane_id: matched.pane_id },
+      event: "pane.output_matched",
+    });
+    await expectHeldUntilSettled(3);
+
+    // Closing a job while its exit output is still being read drops the wake.
+    const job = await start();
+    dropped.emitExit(0);
+    await runTool({ action: "close", id: job.id });
+    expect(busy).toEqual([true, false]);
+    expect(busyAtSend).toHaveLength(3);
+
+    session.sendError = new Error("stale session");
+    const failed = await start();
+    transport.emit({ data: { pane_id: failed.pane_id }, event: "pane.closed" });
+    await waitFor(() => expect(busyAtSend).toHaveLength(4));
+    expect(busy).toEqual([true, false, true, false]);
+  });
+
+  test("unreadable saved jobs stay busy until their failure notice is handled", () => {
+    const { busy, busyAtSend, ctx, hooks, messages } = createHarness(
+      new FakeTransport(),
+      [],
+      { entries: [{ customType: SUSPENDED_JOBS_ENTRY_TYPE, data: {}, type: "custom" }] }
+    );
+    hooks.get("session_start")!({ reason: "reload" }, ctx);
+    expect(busyAtSend).toEqual([true]);
+    hooks.get("message_start")!({
+      message: { ...messages[0]!.message, role: "custom" },
+    });
+    hooks.get("agent_settled")!({});
+    expect(busy).toEqual([true, false]);
   });
 
   test("jobs survive /reload: core jobs resume their wakes and channel jobs report lost tracking", async () => {

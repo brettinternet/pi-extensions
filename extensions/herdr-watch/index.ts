@@ -27,6 +27,7 @@ import {
   watchSuspension,
   type PersistedHerdrWatch,
 } from "./suspension.ts";
+import { createWakeSender } from "./wake.ts";
 import {
   renderHerdrWatchWidget,
   type WatchedAgentSnapshot,
@@ -339,11 +340,17 @@ export function registerHerdrWatch(
   let requestWidgetRender: (() => void) | undefined;
 
   const syncBusy = () => {
-    const busy = active !== undefined;
+    const busy = active !== undefined || wakes.isPending();
     if (busy === lastBusy) return;
     lastBusy = busy;
     pi.events?.emit(HERDR_WATCH_BUSY_EVENT, busy);
   };
+
+  const wakes = createWakeSender(pi, {
+    customType: "herdr-watch",
+    getContext: () => currentContext,
+    onChange: syncBusy,
+  });
 
   const unmountWidget = () => {
     if (widgetMounted && currentContext?.mode === "tui") {
@@ -417,20 +424,13 @@ export function registerHerdrWatch(
 
   const wakeAgent = (watch: ActiveWatch, payload: WatchResultPayload) => {
     if (active !== watch) return;
+    // Send first: teardown reports not busy unless the wake is already pending.
+    wakes.send(formatWakeMessage(watch.label, payload), {
+      elapsed_ms: now() - watch.startedAt,
+      label: watch.label,
+      ...payload,
+    } satisfies HerdrWatchMessageDetails);
     teardownWatch(watch);
-    pi.sendMessage<HerdrWatchMessageDetails>(
-      {
-        content: formatWakeMessage(watch.label, payload),
-        customType: "herdr-watch",
-        details: {
-          elapsed_ms: now() - watch.startedAt,
-          label: watch.label,
-          ...payload,
-        },
-        display: true,
-      },
-      { deliverAs: "followUp", triggerTurn: true }
-    );
   };
 
   const isRelevantEvent = (
@@ -599,14 +599,8 @@ export function registerHerdrWatch(
     const saved = suspendedWatchFrom(ctx.sessionManager.getBranch());
     if (saved === null) return;
     if (!saved) {
-      pi.sendMessage(
-        {
-          content:
-            "The Herdr watch from before the reload could not be restored and will not wake Pi. Start it again if it is still needed.",
-          customType: "herdr-watch",
-          display: true,
-        },
-        { deliverAs: "followUp", triggerTurn: true }
+      wakes.send(
+        "The Herdr watch from before the reload could not be restored and will not wake Pi. Start it again if it is still needed."
       );
       return;
     }
@@ -963,6 +957,7 @@ export function registerHerdrWatch(
   };
 
   pi.on("session_start", (event, ctx) => {
+    wakes.reset();
     reset(event, ctx);
     // Only a reload continues the same session in the same process.
     if (event.reason === "reload") resumeWatch(ctx);
@@ -979,6 +974,7 @@ export function registerHerdrWatch(
         );
       }
     } finally {
+      wakes.reset();
       teardownWatch();
     }
   });

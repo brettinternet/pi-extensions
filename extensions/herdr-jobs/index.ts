@@ -23,6 +23,7 @@ import {
   type JobChannelFactory,
   type JobControlChannel,
 } from "./runner.ts";
+import { createWakeSender } from "../herdr-watch/wake.ts";
 import { wrapCommandWithActiveSandbox } from "../sandbox/runtime.ts";
 import { renderHerdrJobMessage } from "./message.ts";
 import {
@@ -277,6 +278,7 @@ interface ManagedJob {
   monitorActive: boolean;
   outputPollTimer?: ReturnType<typeof setInterval>;
   outputPolling: boolean;
+  outputWakesPending: number;
   paneClosed: boolean;
   readonly paneId: string;
   pendingMatchedLines: string[];
@@ -370,6 +372,7 @@ function fromPersistedJob(saved: PersistedJob): ManagedJob {
     exitPending: false,
     matcher: compileOutputMatcher({ match, regex }),
     outputPolling: false,
+    outputWakesPending: 0,
     reconnectAttempt: 0,
     starting: false,
     stopRequested: false,
@@ -464,13 +467,24 @@ export function registerHerdrJobs(
   let requestWidgetRender: (() => void) | undefined;
 
   const syncBusy = () => {
-    const busy = [...jobs.values()].some(
-      (job) => job.status === "running" && (job.wakeOnExit || job.monitorActive)
-    );
+    const busy =
+      wakes.isPending() ||
+      [...jobs.values()].some(
+        (job) =>
+          job.outputWakesPending > 0 ||
+          (job.exitPending && job.wakeOnExit && !job.stopRequested) ||
+          (job.status === "running" && (job.wakeOnExit || job.monitorActive))
+      );
     if (busy === lastBusy) return;
     lastBusy = busy;
     pi.events?.emit(HERDR_JOBS_BUSY_EVENT, busy);
   };
+
+  const wakes = createWakeSender(pi, {
+    customType: "herdr-job",
+    getContext: () => currentContext,
+    onChange: syncBusy,
+  });
 
   const unmountWidget = () => {
     if (widgetMounted && currentContext?.mode === "tui") {
@@ -616,19 +630,11 @@ export function registerHerdrJobs(
       ...extra,
     };
     const trimmedTail = tail && tail.trim().length > 0 ? tail : undefined;
-    pi.sendMessage(
-      {
-        content: formatWakeMessage(headline, payload, trimmedTail),
-        customType: "herdr-job",
-        details: {
-          ...payload,
-          ...renderMeta,
-          ...(trimmedTail ? { tail: trimmedTail } : {}),
-        },
-        display: true,
-      },
-      { deliverAs: "followUp", triggerTurn: true }
-    );
+    wakes.send(formatWakeMessage(headline, payload, trimmedTail), {
+      ...payload,
+      ...renderMeta,
+      ...(trimmedTail ? { tail: trimmedTail } : {}),
+    });
   };
 
   const flushMatchedLines = async (
@@ -650,12 +656,14 @@ export function registerHerdrJobs(
         job.outputPollTimer = undefined;
       }
     }
+    job.outputWakesPending += 1;
     syncWidget();
 
     const tail =
       snapshotText !== undefined
         ? truncateTail(snapshotText.trimEnd(), WAKE_TAIL_MAX_CHARS)
         : await readTailSafe(job.paneId);
+    job.outputWakesPending -= 1;
 
     const pausedNote =
       job.matchMode === "every" && hitLimit
@@ -762,8 +770,12 @@ export function registerHerdrJobs(
       const tail = job.paneClosed ? "" : await readTailSafe(job.paneId);
       if (jobs.get(job.id) !== job) return;
       if (job.closeOnExit && !job.paneClosed) {
-        await transport.closePane(job.paneId);
-        job.paneClosed = true;
+        try {
+          await transport.closePane(job.paneId);
+          job.paneClosed = true;
+        } catch {
+          // The pane stays open; the exit must still be reported.
+        }
         syncWidget();
       }
       job.exitPending = false;
@@ -795,12 +807,13 @@ export function registerHerdrJobs(
       job.paneClosed = true;
       job.finishedAt = now();
       job.status = "closed";
-      syncWidget();
 
       if (job.wakeOnExit && !job.stopRequested) {
         const headline = `Herdr job ${job.id} (${job.label}) pane ${job.paneId} was closed.`;
+        // Send first: syncing reports not busy unless the wake is already pending.
         emitWake(job, "closed", headline, {});
       }
+      syncWidget();
     }, closeRaceGraceMs);
     job.closeGraceTimer.unref?.();
   };
@@ -945,14 +958,8 @@ export function registerHerdrJobs(
   const resumeJobs = (ctx: ExtensionContext) => {
     const suspended = suspendedJobsFrom(ctx.sessionManager.getBranch());
     if (!suspended) {
-      pi.sendMessage(
-        {
-          content:
-            "Herdr jobs from before the reload could not be restored and will not wake Pi. Check their terminals directly.",
-          customType: "herdr-job",
-          display: true,
-        },
-        { deliverAs: "followUp", triggerTurn: true }
+      wakes.send(
+        "Herdr jobs from before the reload could not be restored and will not wake Pi. Check their terminals directly."
       );
       return;
     }
@@ -1105,6 +1112,7 @@ export function registerHerdrJobs(
         maxWakes,
         monitorActive: matcher !== undefined,
         outputPolling: false,
+        outputWakesPending: 0,
         paneClosed: false,
         paneId: pane.pane_id,
         pendingMatchedLines: [],
@@ -1606,6 +1614,7 @@ export function registerHerdrJobs(
   };
 
   pi.on("session_start", (event, ctx) => {
+    wakes.reset();
     reset(event, ctx);
     // Only a reload continues the same session in the same process.
     if (event.reason === "reload") resumeJobs(ctx);
@@ -1622,6 +1631,7 @@ export function registerHerdrJobs(
         );
       }
     } finally {
+      wakes.reset();
       detachAllJobs();
     }
   });
