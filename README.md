@@ -4,6 +4,7 @@ Extensions and a theme for the [Pi coding agent](https://pi.dev).
 
 | Extension | What it does |
 | --- | --- |
+| [Argument Hints](extensions/argument-hints/README.md) | Completes skill and prompt options from their `argument-hint` |
 | [Ask User Question](extensions/ask-user-question/README.md) | Structured choices, custom answers, and previews via `ask_user_question` |
 | [Copy Prompt](extensions/copy-prompt/README.md) | `Alt+C` copies the editor text |
 | [Footer](extensions/footer/README.md) | Shows context, cache, cost, and Git status |
