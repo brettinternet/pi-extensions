@@ -294,7 +294,8 @@ export default function waitExtension(pi: ExtensionAPI): void {
     if (pending !== expected) return;
     pending = undefined;
     delivering = true;
-    deliveryStarted = false;
+    // A prompt queued into an active run never fires before_agent_start.
+    deliveryStarted = !ctx.isIdle();
     clearTimers();
     clearWidget(ctx);
     persist(undefined);

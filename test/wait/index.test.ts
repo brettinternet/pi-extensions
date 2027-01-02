@@ -239,6 +239,18 @@ describe("wait lifecycle", () => {
     expect(harness.busyEvents.at(-1)).toBe(false);
   });
 
+  test("releases the loop when the run it was queued into settles", async () => {
+    const harness = createHarness();
+    harness.setIdle(false);
+    await harness.submit("5ms check later", "steer");
+    await sleep(15);
+    expect(harness.messages).toHaveLength(1);
+    expect(harness.busyEvents.at(-1)).toBe(true);
+    harness.settle(); // Pi runs it in the active run, without before_agent_start.
+    await Promise.resolve();
+    expect(harness.busyEvents.at(-1)).toBe(false);
+  });
+
   test("starts an Enter-steered timer immediately while busy", async () => {
     const harness = createHarness();
     harness.setIdle(false);
