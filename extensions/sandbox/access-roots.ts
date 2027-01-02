@@ -2,14 +2,10 @@ import {
   chmodSync,
   closeSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   realpathSync,
-  renameSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -51,14 +47,6 @@ const SENSITIVE_SYSTEM_ROOTS: readonly string[] = [
   "/etc",
   "/private/etc",
 ];
-
-export function defaultAccessFile(
-  env: Record<string, string | undefined> = process.env,
-  home = homedir()
-): string {
-  const agentDir = env.PI_CODING_AGENT_DIR?.trim();
-  return join(agentDir || join(home, ".pi", "agent"), "access.json");
-}
 
 export function defaultPromptTelemetryFile(
   env: Record<string, string | undefined> = process.env,
@@ -189,32 +177,11 @@ export function grantRootForPath(canonicalTarget: string, home = homedir()): str
   }
 }
 
-export function readPermanentAccessRoots(file = defaultAccessFile()): string[] {
-  if (!existsSync(file)) return [];
-  try {
-    const stat = lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink()) return [];
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      !("roots" in parsed) ||
-      !Array.isArray((parsed as { roots: unknown }).roots)
-    ) {
-      return [];
-    }
-    return [
-      ...new Set(
-        ((parsed as { roots: unknown[] }).roots).filter(
-          (item): item is string => typeof item === "string" && isAbsolute(item)
-        )
-      ),
-    ];
-  } catch {
-    return [];
-  }
-}
-
+/**
+ * Session `/access` grants, the only grants that add sandbox write roots. Permanent grants
+ * (access.json) only silence dcg-guard's path prompts; permanent write roots belong in
+ * the sandbox config's `profiles.<mode>.allowWrite`.
+ */
 export function readSessionAccessRoots(entries: readonly SessionEntryLike[]): string[] {
   let latest: string[] = [];
   for (const entry of entries) {
@@ -236,40 +203,6 @@ export function readSessionAccessRoots(entries: readonly SessionEntryLike[]): st
     }
   }
   return latest;
-}
-
-export function collectAccessGrantRoots(
-  entries: readonly SessionEntryLike[],
-  accessFile = defaultAccessFile()
-): string[] {
-  return [...new Set([...readPermanentAccessRoots(accessFile), ...readSessionAccessRoots(entries)])];
-}
-
-export function persistPermanentAccessGrant(root: string, file = defaultAccessFile()): string[] {
-  if (existsSync(file) && lstatSync(file).isSymbolicLink()) {
-    throw new Error(`Refusing to write symlinked access file: ${file}`);
-  }
-  mkdirSync(dirname(file), { recursive: true });
-  const current = readPermanentAccessRoots(file);
-  const next = [...new Set([...current, root])].sort();
-  const pending = `${file}.pending`;
-  const fd = openSync(pending, "wx", 0o600);
-  try {
-    writeFileSync(fd, `${JSON.stringify({ version: 1, roots: next }, null, 2)}\n`, "utf8");
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(pending, file);
-  } catch (err) {
-    try {
-      unlinkSync(pending);
-    } catch {
-      // ignore
-    }
-    throw err;
-  }
-  return next;
 }
 
 export function appendSandboxPromptTelemetry(

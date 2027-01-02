@@ -91,6 +91,15 @@ describe("git worktree sandbox rules", () => {
     expect(rules.denyWrite).toContain("/Users/test/dev/me/repo/.git/packed-refs");
   });
 
+  test("lets a dev worktree write shared git state and backlog items but not the primary's sources", () => {
+    const rules = gitWriteRulesForLayout(linkedLayout, "dev", "darwin");
+    expect(rules.allowWrite).toContain("/Users/test/dev/me/repo/.git");
+    expect(rules.allowWrite).toContain("/Users/test/dev/me/repo/backlog");
+    expect(rules.allowWrite).not.toContain("/Users/test/dev/me/repo");
+    expect(rules.denyWrite).toContain("/Users/test/dev/me/repo/.git/hooks");
+    expect(rules.denyWrite).toContain("/Users/test/dev/me/repo/.git/config");
+  });
+
   test("appends GIT_CONFIG_* entries without overwriting prior entries", () => {
     const env1 = appendGitConfigEnv(
       { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.name", GIT_CONFIG_VALUE_0: "Bot" },

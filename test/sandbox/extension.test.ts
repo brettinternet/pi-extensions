@@ -110,17 +110,22 @@ describe("extensions/sandbox Pi extension (Phase 3)", () => {
     }
   });
 
-  test("enforces read/edit/write guard and shares /access grants as live bash write roots in dev mode", async () => {
+  test("enforces read/edit/write guard and shares session /access grants as live bash write roots in dev mode", async () => {
     // Place test dirs under $HOME (read-only parent in dev) to mirror ~/dev/me.
     const root = realpathSync(mkdtempSync(join(homedir(), ".pi-sandbox-ext-test-")));
     const workspace = join(root, "ws");
     const otherRepo = join(root, "other-repo");
     const otherSub = join(otherRepo, "src");
-    const accessFile = join(root, "access.json");
+    const agentDir = join(root, "agent");
+    const configured = join(root, "configured");
     const telemetryFile = join(root, "prompts.jsonl");
     mkdirSync(workspace, { recursive: true });
     mkdirSync(join(otherRepo, ".git"), { recursive: true });
     mkdirSync(otherSub, { recursive: true });
+    mkdirSync(configured, { recursive: true });
+    // A permanent /access grant silences dcg-guard's path prompts; it must not open writes here.
+    mkdirSync(agentDir, { recursive: true });
+    writeFileSync(join(agentDir, "access.json"), JSON.stringify({ version: 1, roots: [root] }));
     writeFileSync(join(workspace, ".env"), "WS_ENV=1\n");
     writeFileSync(join(workspace, ".env.local"), "WS_LOCAL=1\n");
     writeFileSync(join(workspace, ".env.production"), "PROD=secret\n");
@@ -131,17 +136,18 @@ describe("extensions/sandbox Pi extension (Phase 3)", () => {
     const sessionEnv: Record<string, string | undefined> = {
       ...process.env,
       PI_SANDBOX_PROFILE: "dev",
+      PI_CODING_AGENT_DIR: agentDir,
       DEEPSEEK_API_KEY: "must-be-scrubbed",
     };
     const ext = registerSandboxExtension(harness.pi, {
       env: sessionEnv,
-      accessFile,
       telemetryFile,
       userConfig: {
         version: 1,
         allowRead: [root, "~/.dotfiles", "~/.local/share/mise", "~/.bun"],
         envDenyGlobs: [join(root, "*", ".env*")],
         workspaceEnvAllow: [".env", ".env.local"],
+        profiles: { dev: { allowWrite: [configured] } },
       },
     });
 
@@ -214,6 +220,12 @@ describe("extensions/sandbox Pi extension (Phase 3)", () => {
       )) as { content?: Array<{ type: string; text?: string }> } | undefined;
       expect(hinted?.content?.[1]?.text).toContain("/access allow");
 
+      // Configured profile write roots need no prompt.
+      expect(
+        await toolCall({ toolName: "write", input: { path: join(configured, "new.ts") } }, sessionCtx)
+      ).toBeUndefined();
+      expect(prompts.length).toBe(0);
+
       // 4. write outside workspace prompts snapped to Git repo root; "Allow for this session" persists entry.
       const writeOutside = await toolCall(
         { toolName: "write", input: { path: join(otherSub, "new.ts") } },
@@ -222,7 +234,7 @@ describe("extensions/sandbox Pi extension (Phase 3)", () => {
       expect(writeOutside).toBeUndefined();
       expect(prompts.length).toBe(1);
       expect(prompts[0]!.title).toContain(otherRepo);
-      expect(prompts[0]!.choices).toContain("Allow permanently");
+      expect(prompts[0]!.choices).not.toContain("Allow permanently");
       expect(
         harness.entries.some(
           (e) =>
@@ -233,8 +245,8 @@ describe("extensions/sandbox Pi extension (Phase 3)", () => {
       ).toBe(true);
       expect(readFileSync(telemetryFile, "utf8")).toContain('"source":"sandbox:write-access"');
 
-      // 5. Sensitive write prompt NEVER offers "Allow permanently".
-      const { ctx: denyCtx, prompts: sensPrompts } = harness.makeCtx({
+      // 5. Sensitive writes prompt and can be denied.
+      const { ctx: denyCtx } = harness.makeCtx({
         cwd: workspace,
         selectAnswer: "Deny",
       });
@@ -243,7 +255,6 @@ describe("extensions/sandbox Pi extension (Phase 3)", () => {
         denyCtx
       )) as { block?: boolean } | undefined;
       expect(writeSens?.block).toBe(true);
-      expect(sensPrompts[0]!.choices).not.toContain("Allow permanently");
 
       // 6. After session grant, the VERY NEXT bash command can write inside otherRepo!
       const afterGrant = await bashTool.execute(

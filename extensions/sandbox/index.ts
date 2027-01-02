@@ -14,14 +14,11 @@ import {
   ACCESS_SESSION_ENTRY,
   appendSandboxPromptTelemetry,
   canonicalizeTargetPath,
-  collectAccessGrantRoots,
-  defaultAccessFile,
   defaultPromptTelemetryFile,
   grantRootForPath,
   isDeniedEnvRead,
   isSensitivePath,
   isWithinRoot,
-  persistPermanentAccessGrant,
   readSessionAccessRoots,
 } from "./access-roots.ts";
 import { DEFAULT_WORKSPACE_ENV_ALLOW, expandTilde, type SandboxUserConfig } from "./config.ts";
@@ -35,7 +32,6 @@ export interface SandboxExtensionOptions {
   readonly env?: Record<string, string | undefined>;
   readonly configPath?: string;
   readonly userConfig?: SandboxUserConfig;
-  readonly accessFile?: string;
   readonly telemetryFile?: string;
   readonly home?: string;
   readonly localOperations?: BashOperations;
@@ -81,7 +77,6 @@ export function registerSandboxExtension(
 ): { readonly runtime: SessionSandboxRuntime; dispose(): Promise<void> } {
   const env = options.env ?? process.env;
   const home = options.home ?? homedir();
-  const accessFile = options.accessFile ?? defaultAccessFile(env, home);
   const telemetryFile = options.telemetryFile ?? defaultPromptTelemetryFile(env, home);
   const localOps = options.localOperations ?? createLocalBashOperations();
 
@@ -94,15 +89,13 @@ export function registerSandboxExtension(
 
   let currentCtx: ExtensionContext | undefined;
 
-  const activeAccessRoots = (ctx: ExtensionContext | undefined): string[] => {
-    const entries = ctx?.sessionManager?.getEntries?.() ?? [];
-    return collectAccessGrantRoots(entries, accessFile);
-  };
+  const sessionWriteGrants = (ctx: ExtensionContext | undefined): string[] =>
+    readSessionAccessRoots(ctx?.sessionManager?.getEntries?.() ?? []);
 
   const syncGlobalWrapper = () => {
     if (runtime.isShellSandboxingActive()) {
       setActiveSandboxWrapper((command, cwd, wrapOpts) => {
-        const grants = activeAccessRoots(currentCtx);
+        const grants = sessionWriteGrants(currentCtx);
         const mergedWrite = [
           ...grants,
           ...(wrapOpts?.extraAllowWrite ?? []),
@@ -126,7 +119,7 @@ export function registerSandboxExtension(
       if (!runtime.isShellSandboxingActive()) {
         return localOps.exec(command, cwd, execOpts);
       }
-      const grants = activeAccessRoots(currentCtx);
+      const grants = sessionWriteGrants(currentCtx);
       const wrapped = await runtime.wrapCommand(command, cwd, {
         env: execOpts.env ?? process.env,
         extraAllowWrite: grants,
@@ -197,15 +190,18 @@ export function registerSandboxExtension(
       return;
     }
 
-    // edit / write: allow inside workspace, temp dir, configured caches, or /access grants.
-    const grants = activeAccessRoots(ctx);
-    const cacheRoots = (loaded.config.allowWriteCaches ?? []).map((p) =>
-      canonicalExisting(expandTilde(p, home))
-    );
+    // edit / write: allow inside workspace, temp dir, configured caches and profile write
+    // roots, or session /access grants.
+    const grants = sessionWriteGrants(ctx);
+    const profile = runtime.getMode() === "ops" ? "ops" : "dev";
+    const configuredRoots = [
+      ...(loaded.config.allowWriteCaches ?? []),
+      ...(loaded.config.profiles?.[profile]?.allowWrite ?? []),
+    ].map((p) => canonicalExisting(expandTilde(p, home)));
     const writeRoots = [
       workspace,
       ...defaultTempWriteRoots(home),
-      ...cacheRoots,
+      ...configuredRoots,
       ...grants,
     ];
 
@@ -216,14 +212,12 @@ export function registerSandboxExtension(
     if (!ctx.hasUI) {
       return {
         block: true,
-        reason: `Blocked by sandbox (${runtime.getMode()}): write outside allowed roots (${target}). Use /access allow <dir> to grant write access.`,
+        reason: `Blocked by sandbox (${runtime.getMode()}): write outside allowed roots (${target}). Use /access allow <dir> to grant write access for this session.`,
       };
     }
 
     const grantRoot = grantRootForPath(target, home);
-    const choices = sensitive
-      ? ["Deny", "Allow once", "Allow for this session"]
-      : ["Deny", "Allow once", "Allow for this session", "Allow permanently"];
+    const choices = ["Deny", "Allow once", "Allow for this session"];
 
     const startedAt = Date.now();
     const title = sensitive
@@ -255,10 +249,6 @@ export function registerSandboxExtension(
       pi.appendEntry(ACCESS_SESSION_ENTRY, { version: 1, roots: next });
       return;
     }
-    if (choice === "Allow permanently" && !sensitive) {
-      persistPermanentAccessGrant(grantRoot, accessFile);
-      return;
-    }
     return {
       block: true,
       reason: `Blocked by user: write access to ${grantRoot} denied.`,
@@ -274,7 +264,7 @@ export function registerSandboxExtension(
       .map((item) => item.text)
       .join("\n");
     if (!EPERM_PATTERN.test(text)) return;
-    const hint = `\n[sandbox(${runtime.getMode()}): write outside allowed roots was denied by the OS sandbox. Run \`/access allow <dir>\` to add a write root.]`;
+    const hint = `\n[sandbox(${runtime.getMode()}): write outside allowed roots was denied by the OS sandbox. Run \`/access allow <dir>\` to add a write root for this session.]`;
     return {
       content: [...event.content, { type: "text", text: hint }],
     };
@@ -296,12 +286,12 @@ export function registerSandboxExtension(
       if (arg === "status") {
         const mode = runtime.getMode();
         const loaded = runtime.loadConfig();
-        const grants = activeAccessRoots(ctx);
+        const grants = sessionWriteGrants(ctx);
         const lines = [
           `Sandbox mode: ${mode === "worker-external" ? "worker (whole-process)" : mode}`,
           `Workspace: ${canonicalExisting(ctx.cwd || process.cwd())}`,
           `Config: ${loaded.path}${loaded.exists ? "" : " (not found; using defaults)"}`,
-          `Write grants (/access): ${grants.length > 0 ? grants.join(", ") : "(none)"}`,
+          `Session write grants (/access): ${grants.length > 0 ? grants.join(", ") : "(none)"}`,
         ];
         ctx.ui.notify(lines.join("\n"), "info");
         return;

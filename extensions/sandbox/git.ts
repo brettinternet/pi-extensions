@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import type { SandboxProfileName } from "./config.ts";
 
@@ -108,11 +108,9 @@ export function gitWriteRulesForLayout(
         );
       }
     } else {
-      // dev / ops: allow normal ref operations across the repo while keeping hooks and config denied
-      allowWrite.push(
-        join(layout.commonDir, "refs"),
-        join(layout.commonDir, "packed-refs")
-      );
+      // dev / ops: same .git access as a primary checkout (hooks and config stay denied), plus
+      // the primary's backlog/, where `bl` writes and may auto-commit items from any worktree.
+      allowWrite.push(layout.commonDir, join(dirname(layout.commonDir), "backlog"));
     }
     return { allowRead, allowWrite, denyWrite };
   }
